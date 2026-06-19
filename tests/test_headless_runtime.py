@@ -1,0 +1,112 @@
+import unittest
+
+from telegram_dual_agent.headless_runtime import HeadlessAgentRuntime
+from telegram_dual_agent.processes import ProcessRegistry
+
+
+class FakeRunner:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, argv, *, cwd=None, input_text=None, task_id=None):
+        self.calls.append((argv, cwd, input_text, task_id))
+        if argv[0] == "claude":
+            return '{"status":"AGREED","text":"Claude plan","session_id":"claude-session"}'
+        return '{"verdict":"APPROVE","text":"Codex review","session_id":"codex-session"}'
+
+
+class HeadlessRuntimeTests(unittest.TestCase):
+    def test_claude_turn_uses_print_json_and_resume_when_session_exists(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        result = runtime.claude_turn("Plan this", {"claude_session_id": "prev"})
+
+        argv, cwd, _, _ = runner.calls[0]
+        self.assertEqual(argv[:4], ["claude", "-p", "Plan this", "--output-format"])
+        self.assertIn("json", argv)
+        self.assertIn("--json-schema", argv)
+        self.assertIn("--append-system-prompt", argv)
+        self.assertIn("--resume", argv)
+        self.assertIn("prev", argv)
+        self.assertEqual(cwd, "/repo")
+        self.assertEqual(result["fields"]["status"], "AGREED")
+        self.assertEqual(result["session_id"], "claude-session")
+
+    def test_codex_turn_uses_read_only_for_review_and_workspace_write_for_execute(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        runtime.codex_turn("Review this", {}, mode="review")
+        runtime.codex_turn("Execute this", {}, mode="execute")
+
+        review_argv = runner.calls[0][0]
+        execute_argv = runner.calls[1][0]
+        self.assertEqual(review_argv[:2], ["codex", "exec"])
+        self.assertIn("--sandbox", review_argv)
+        self.assertIn("read-only", review_argv)
+        self.assertIn("--output-schema", review_argv)
+        self.assertIn("workspace-write", execute_argv)
+
+    def test_codex_turn_ignores_user_config_to_avoid_global_mcp_failures(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        runtime.codex_turn("Review this", {}, mode="review")
+
+        argv = runner.calls[0][0]
+        self.assertIn("--ignore-user-config", argv)
+
+    def test_runtime_uses_configured_binary_paths(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(
+            runner=runner,
+            repo_path="/repo",
+            claude_bin="/custom/claude",
+            codex_bin="/custom/codex",
+        )
+
+        runtime.claude_turn("Plan", {})
+        runtime.codex_turn("Review", {}, mode="review")
+
+        self.assertEqual(runner.calls[0][0][0], "/custom/claude")
+        self.assertEqual(runner.calls[1][0][0], "/custom/codex")
+
+    def test_runtime_passes_task_id_to_runner_for_abort_tracking(self):
+        class TaskAwareRunner(FakeRunner):
+            def run(self, argv, *, cwd=None, input_text=None, task_id=None):
+                self.calls.append((argv, cwd, input_text, task_id))
+                return '{"status":"AGREED","text":"Claude plan","session_id":"claude-session"}'
+
+        runner = TaskAwareRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        runtime.claude_turn("Plan this", {"task": {"task_id": "task-1"}})
+
+        self.assertEqual(runner.calls[0][3], "task-1")
+
+
+class ProcessRegistryTests(unittest.TestCase):
+    def test_abort_kills_registered_process_groups(self):
+        killed = []
+        registry = ProcessRegistry(killpg=lambda pgid, sig: killed.append((pgid, sig)))
+        registry.register(task_id="task-1", pid=1234)
+
+        registry.abort("task-1")
+
+        self.assertEqual(killed[0][0], 1234)
+        self.assertNotIn("task-1", registry.running_task_ids())
+
+    def test_registry_is_thread_safe_for_register_unregister(self):
+        registry = ProcessRegistry(killpg=lambda pgid, sig: None)
+
+        for pid in range(100):
+            registry.register(task_id="task-1", pid=pid)
+        for pid in range(100):
+            registry.unregister(task_id="task-1", pid=pid)
+
+        self.assertEqual(registry.running_task_ids(), set())
+
+
+if __name__ == "__main__":
+    unittest.main()

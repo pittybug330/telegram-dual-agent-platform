@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        store,
+        runtime,
+        messenger,
+        *,
+        max_rounds: int = 6,
+        worktree_manager=None,
+        process_registry=None,
+        transcript_writer=None,
+        reporter=None,
+    ):
+        self.store = store
+        self.runtime = runtime
+        self.messenger = messenger
+        self.max_rounds = max_rounds
+        self.worktree_manager = worktree_manager
+        self.process_registry = process_registry
+        self.transcript_writer = transcript_writer
+        self.reporter = reporter
+        self._task_gate_lock = threading.Lock()
+        self._discussion_locks: dict[str, threading.Lock] = {}
+
+    def start_task(self, repo_path: str, task_text: str, *, user_id: int) -> str:
+        with self._task_gate_lock:
+            active_task = self.store.active_task()
+            if active_task is not None:
+                raise RuntimeError(f"Task {active_task['task_id']} is already active")
+            task_id = self.store.create_task(repo_path=repo_path)
+        self._append_event(
+            task_id,
+            actor="human",
+            event_type="plan",
+            payload={"text": task_text, "user_id": user_id},
+        )
+        try:
+            self._run_discussion(task_id, task_text, user_id=user_id)
+        except Exception:
+            if self._is_aborted(task_id):
+                return task_id
+            self.store.update_task(task_id, status="FAILED")
+            raise
+        return task_id
+
+    def approve(self, task_id: str, *, nonce: str, user_id: int) -> bool:
+        if not self.store.verify_approval(task_id, nonce, user_id):
+            self._append_event(
+                task_id,
+                actor="system",
+                event_type="reject",
+                payload={"reason": "invalid_approval", "user_id": user_id},
+            )
+            return False
+        if self._is_aborted(task_id):
+            return False
+
+        self.store.record_approval(task_id=task_id, nonce=nonce, user_id=user_id, decision="approve")
+        self._append_event(task_id, actor="human", event_type="approve", payload={"user_id": user_id})
+        self.store.update_task(task_id, status="EXECUTING")
+
+        execution_runtime = self.runtime
+        report_repo_path = None
+        if self.worktree_manager is not None:
+            task = self.store.get_task(task_id)
+            worktree = self.worktree_manager.prepare(repo_path=task["repo_path"], task_id=task_id)
+            report_repo_path = str(worktree.worktree_path)
+            self.store.update_task(
+                task_id,
+                worktree_path=str(worktree.worktree_path),
+                branch=worktree.branch,
+            )
+            if getattr(worktree, "was_dirty", False):
+                self.messenger.post_system_message(
+                    "Target repo is dirty; executing from an isolated worktree based on HEAD."
+                )
+            if hasattr(self.runtime, "for_repo"):
+                execution_runtime = self.runtime.for_repo(worktree.worktree_path)
+        if self._is_aborted(task_id):
+            return False
+
+        try:
+            result = execution_runtime.codex_turn(self._build_execution_prompt(task_id), self._context(task_id), mode="execute")
+        except Exception:
+            if self._is_aborted(task_id):
+                return False
+            raise
+        if self._is_aborted(task_id):
+            return False
+        self._append_event(
+            task_id,
+            actor="codex",
+            event_type="execute",
+            payload={"fields": result["fields"], "text": result["text"]},
+            session_id=result.get("session_id"),
+        )
+        execution_verdict = result["fields"].get("verdict") if isinstance(result["fields"], dict) else None
+        execution_failed = execution_verdict in {"CHANGES_REQUESTED", "REJECT"}
+        report_text = result["text"]
+        has_changes = True
+        if self.reporter is not None:
+            task = self.store.get_task(task_id)
+            report_repo_path = report_repo_path or task.get("worktree_path") or task["repo_path"]
+            risks = result["fields"].get("risks") if isinstance(result["fields"], dict) else []
+            report_text = self.reporter.build(repo_path=report_repo_path, tests=result["text"], risks=risks or [])
+            if hasattr(self.reporter, "has_changes"):
+                has_changes = bool(self.reporter.has_changes(repo_path=report_repo_path))
+            self._append_event(task_id, actor="system", event_type="report", payload={"text": report_text})
+        self.messenger.post_agent_message("codex", report_text)
+        if execution_failed:
+            self.store.update_task(task_id, status="FAILED")
+            self.messenger.post_system_message(
+                f"Task {task_id} FAILED: execution did not complete successfully."
+            )
+            return False
+        if not has_changes:
+            self.store.update_task(task_id, status="FAILED")
+            self.messenger.post_system_message(f"Task {task_id} FAILED: no file changes were produced.")
+            return False
+        if self.store.get_task(task_id)["status"] != "EXECUTING":
+            return False
+        self.store.update_task(task_id, status="DONE")
+        self.messenger.post_system_message(f"Task {task_id} DONE")
+        return True
+
+    def approve_latest(self, *, user_id: int) -> bool:
+        approval = self.store.latest_pending_approval(user_id=user_id)
+        if approval is None:
+            self.messenger.post_system_message("No pending approval for your user.")
+            return False
+        return self.approve(str(approval["task_id"]), nonce=str(approval["nonce"]), user_id=user_id)
+
+    def reject(self, task_id: str, *, nonce: str, user_id: int) -> bool:
+        if not self.store.verify_approval(task_id, nonce, user_id):
+            self._append_event(
+                task_id,
+                actor="system",
+                event_type="reject",
+                payload={"reason": "invalid_rejection", "user_id": user_id},
+            )
+            return False
+        self.store.record_approval(task_id=task_id, nonce=nonce, user_id=user_id, decision="reject")
+        self._append_event(task_id, actor="human", event_type="reject", payload={"user_id": user_id})
+        self.store.update_task(task_id, status="REJECTED")
+        self.messenger.post_system_message(f"Task {task_id} rejected")
+        return True
+
+    def inject(self, task_id: str | None, text: str, *, user_id: int) -> None:
+        resolved_task_id = task_id or self._latest_task_id()
+        self._append_event(
+            resolved_task_id,
+            actor="human",
+            event_type="inject",
+            payload={"text": text, "user_id": user_id},
+        )
+        self.messenger.post_system_message(f"Human guidance injected into task {resolved_task_id}")
+        status = self.store.get_task(resolved_task_id)["status"]
+        if status in {"AWAITING_HUMAN", "AWAITING_APPROVAL"}:
+            with self._discussion_lock(resolved_task_id):
+                status = self.store.get_task(resolved_task_id)["status"]
+                if status in {"AWAITING_HUMAN", "AWAITING_APPROVAL"}:
+                    self._run_discussion(resolved_task_id, text, user_id=user_id)
+
+    def abort(self, task_id: str, *, user_id: int) -> None:
+        if self.process_registry is not None:
+            self.process_registry.abort(task_id)
+        self._append_event(task_id, actor="human", event_type="abort", payload={"user_id": user_id})
+        self.store.update_task(task_id, status="ABORTED")
+        self.messenger.post_system_message(f"Task {task_id} aborted")
+
+    def abort_latest(self, *, user_id: int) -> None:
+        self.abort(self._latest_task_id(), user_id=user_id)
+
+    def cleanup(self, task_id: str) -> None:
+        task = self.store.get_task(task_id)
+        if self.worktree_manager and task.get("worktree_path") and task.get("branch"):
+            self.worktree_manager.cleanup(
+                repo_path=task["repo_path"],
+                worktree_path=task["worktree_path"],
+                branch=task["branch"],
+            )
+        self._append_event(task_id, actor="system", event_type="report", payload={"cleanup": True})
+        self.messenger.post_system_message(f"Task {task_id} cleanup complete")
+
+    def status_latest(self) -> str:
+        task = self.store.latest_task()
+        if task is None:
+            return "No active task"
+        return f"Task {task['task_id']}: {task['status']} ({task['rounds']} rounds)"
+
+    def summary_latest(self) -> str:
+        return self.summary(self._latest_task_id())
+
+    def _run_discussion(self, task_id: str, task_text: str, *, user_id: int) -> None:
+        claude_result = self.runtime.claude_turn(self._build_planning_prompt(task_text), self._context(task_id))
+        self._record_agent_turn(task_id, "claude", "plan", claude_result)
+        self.store.update_task(task_id, status="REVIEWING")
+
+        last_prompt = claude_result["text"]
+        for round_number in range(1, self.max_rounds + 1):
+            codex_result = self.runtime.codex_turn(last_prompt, self._context(task_id), mode="review")
+            self._record_agent_turn(task_id, "codex", "review", codex_result)
+            self.store.update_task(task_id, rounds=round_number)
+
+            if codex_result["fields"].get("verdict") == "APPROVE":
+                if claude_result["fields"].get("status") == "AGREED":
+                    self._await_approval(task_id, user_id=user_id)
+                    return
+                claude_result = self.runtime.claude_turn(
+                    self._build_final_confirmation_prompt(codex_result["text"]),
+                    self._context(task_id),
+                )
+                self._record_agent_turn(task_id, "claude", "revise", claude_result)
+                if claude_result["fields"].get("status") == "AGREED":
+                    self._await_approval(task_id, user_id=user_id)
+                    return
+                last_prompt = claude_result["text"]
+                continue
+
+            if codex_result["fields"].get("verdict") == "REJECT":
+                self._escalate_to_human(
+                    task_id,
+                    user_id=user_id,
+                    message="Codex returned REJECT. Human guidance is required.",
+                )
+                return
+
+            if round_number >= self.max_rounds:
+                break
+
+            claude_result = self.runtime.claude_turn(codex_result["text"], self._context(task_id))
+            self._record_agent_turn(task_id, "claude", "revise", claude_result)
+            last_prompt = claude_result["text"]
+
+        self._escalate_to_human(
+            task_id,
+            user_id=user_id,
+            message=f"MAX_ROUNDS={self.max_rounds} reached. Use /inject, /approve, or /abort.",
+        )
+
+    def _await_approval(self, task_id: str, *, user_id: int) -> None:
+        nonce = self.store.create_approval(task_id=task_id, user_id=user_id)
+        summary = self.summary(task_id)
+        self.store.update_task(task_id, status="AWAITING_APPROVAL")
+        self.messenger.post_approval_request(task_id, nonce, summary)
+
+    def _escalate_to_human(self, task_id: str, *, user_id: int, message: str) -> None:
+        nonce = self.store.create_approval(task_id=task_id, user_id=user_id)
+        self.store.update_task(task_id, status="AWAITING_HUMAN")
+        self.messenger.post_system_message(message)
+        self.messenger.post_approval_request(task_id, nonce, f"{message}\n\n{self.summary(task_id)}")
+
+    def summary(self, task_id: str) -> str:
+        events = self.store.list_events(task_id)
+        agent_events = [event for event in events if event["actor"] in {"claude", "codex"}]
+        lines = [f"Task {task_id} summary:"]
+        for event in agent_events[-4:]:
+            text = event["payload"].get("text", "")
+            lines.append(f"- {event['actor']}: {text[:240]}")
+        return "\n".join(lines)
+
+    def _latest_task_id(self) -> str:
+        task = self.store.latest_task()
+        if task is None:
+            raise KeyError("No task exists")
+        return str(task["task_id"])
+
+    def _record_agent_turn(self, task_id: str, actor: str, event_type: str, result: dict[str, Any]) -> None:
+        self._append_event(
+            task_id,
+            actor=actor,
+            event_type=event_type,
+            payload={"fields": result["fields"], "text": result["text"]},
+            session_id=result.get("session_id"),
+        )
+        self.messenger.post_agent_message(actor, result["text"])
+
+    def _append_event(self, task_id: str, *, actor: str, event_type: str, payload: dict[str, Any], session_id: str | None = None) -> None:
+        self.store.append_event(task_id, actor=actor, event_type=event_type, payload=payload, session_id=session_id)
+        if self.transcript_writer is not None:
+            event = self.store.list_events(task_id)[-1]
+            self.transcript_writer.append_event(task_id, event)
+
+    def _context(self, task_id: str) -> dict[str, Any]:
+        return {"task": self.store.get_task(task_id), "events": self.store.list_events(task_id)}
+
+    def _is_aborted(self, task_id: str) -> bool:
+        return self.store.get_task(task_id)["status"] == "ABORTED"
+
+    def _discussion_lock(self, task_id: str) -> threading.Lock:
+        with self._task_gate_lock:
+            lock = self._discussion_locks.get(task_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._discussion_locks[task_id] = lock
+            return lock
+
+    def _build_planning_prompt(self, task_text: str) -> str:
+        return (
+            "You are Claude Code acting as planner only. Do not edit files. "
+            "Return structured fields with status PROPOSING, REVISED, or AGREED.\n\n"
+            f"TASK:\n{task_text}"
+        )
+
+    def _build_final_confirmation_prompt(self, codex_text: str) -> str:
+        return (
+            "Codex approved the current plan. Confirm whether you agree with the exact approved plan. "
+            "Return status AGREED only if no further changes are needed; otherwise return REVISED.\n\n"
+            f"CODEX REVIEW:\n{codex_text}"
+        )
+
+    def _build_execution_prompt(self, task_id: str) -> str:
+        events = self.store.list_events(task_id)
+        human_plan = _last_event_text(events, actor="human", event_type="plan")
+        claude_plan = _last_event_text(events, actor="claude")
+        codex_review = _last_event_text(events, actor="codex", event_type="review")
+        return (
+            "Execute the approved plan in workspace-write mode. "
+            "Make the requested file changes directly in this repository. "
+            "If you cannot make the changes, return CHANGES_REQUESTED and explain why. "
+            "Report changed files, tests, and remaining risks.\n\n"
+            f"Task id: {task_id}\n\n"
+            f"ORIGINAL USER TASK:\n{human_plan or '(missing)'}\n\n"
+            f"APPROVED CLAUDE PLAN:\n{claude_plan or '(missing)'}\n\n"
+            f"CODEX REVIEW / APPROVAL:\n{codex_review or '(missing)'}"
+        )
+
+
+def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: str | None = None) -> str:
+    for event in reversed(events):
+        if event["actor"] != actor:
+            continue
+        if event_type is not None and event["type"] != event_type:
+            continue
+        text = event["payload"].get("text")
+        if isinstance(text, str):
+            return text
+    return ""

@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["PROPOSING", "REVISED", "AGREED"]
+    },
+    "text": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": ["string", "null"]
+    }
+  },
+  "required": ["status", "text", "session_id"],
+  "additionalProperties": false
+}

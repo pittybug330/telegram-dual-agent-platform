@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: install-launch-agent /path/to/target-repo" >&2
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
+if [ "${1:-}" = "" ]; then
+  usage
+  exit 2
+fi
+
+repo="$1"
+if [ ! -d "$repo" ]; then
+  echo "install-launch-agent: target repo does not exist: $repo" >&2
+  exit 2
+fi
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+platform="$(cd "$script_dir/.." && pwd)"
+repo="$(cd "$repo" && pwd)"
+label="${TELEGRAM_AGENT_LABEL:-com.joshua.telegram-dual-agent}"
+launcher="${TELEGRAM_AGENT_LAUNCHER:-$HOME/work/.bin/telegram-agent}"
+env_dir="${TELEGRAM_AGENT_ENV_DIR:-$HOME/work/personal}"
+launch_agents="$HOME/Library/LaunchAgents"
+plist="$launch_agents/$label.plist"
+log_dir="$platform/logs"
+
+if [ ! -x "$launcher" ]; then
+  echo "install-launch-agent: launcher is not executable: $launcher" >&2
+  exit 2
+fi
+
+mkdir -p "$launch_agents" "$log_dir"
+
+python3 -m telegram_dual_agent.launch_agent \
+  --label "$label" \
+  --launcher "$launcher" \
+  --repo "$repo" \
+  --platform "$platform" \
+  --env-dir "$env_dir" \
+  --stdout "$log_dir/telegram-agent.out.log" \
+  --stderr "$log_dir/telegram-agent.err.log" \
+  > "$plist"
+
+launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
+launchctl enable "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+launchctl kickstart -k "gui/$(id -u)/$label"
+launchctl print "gui/$(id -u)/$label"
+
+echo "Installed $label"
+echo "Plist: $plist"
+echo "Logs: $log_dir/telegram-agent.out.log and $log_dir/telegram-agent.err.log"

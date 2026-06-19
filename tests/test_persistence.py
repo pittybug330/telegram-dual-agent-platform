@@ -1,0 +1,84 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from telegram_dual_agent.persistence import EventStore
+
+
+class EventStoreTests(unittest.TestCase):
+    def test_task_events_and_approval_survive_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            store = EventStore(db_path)
+            task_id = store.create_task(repo_path="/repo")
+            store.append_event(
+                task_id,
+                actor="claude",
+                event_type="plan",
+                payload={"status": "PROPOSING", "text": "Plan"},
+                session_id="claude-1",
+            )
+            nonce = store.create_approval(task_id=task_id, user_id=42)
+            store.record_approval(task_id=task_id, nonce=nonce, user_id=42, decision="approve")
+
+            reopened = EventStore(db_path)
+            task = reopened.get_task(task_id)
+            events = reopened.list_events(task_id)
+            approval = reopened.get_approval(task_id)
+
+            self.assertEqual(task["status"], "IDLE")
+            self.assertEqual(events[0]["payload"]["status"], "PROPOSING")
+            self.assertEqual(events[0]["session_id"], "claude-1")
+            self.assertEqual(approval["nonce"], nonce)
+            self.assertEqual(approval["decision"], "approve")
+
+    def test_approval_rejects_wrong_user_or_nonce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            nonce = store.create_approval(task_id=task_id, user_id=42)
+
+            self.assertFalse(store.verify_approval(task_id, "wrong", 42))
+            self.assertFalse(store.verify_approval(task_id, nonce, 99))
+            self.assertTrue(store.verify_approval(task_id, nonce, 42))
+
+    def test_latest_pending_approval_for_user(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            first_task = store.create_task(repo_path="/repo")
+            first_nonce = store.create_approval(task_id=first_task, user_id=42)
+            store.record_approval(task_id=first_task, nonce=first_nonce, user_id=42, decision="reject")
+            latest_task = store.create_task(repo_path="/repo")
+            latest_nonce = store.create_approval(task_id=latest_task, user_id=42)
+
+            approval = store.latest_pending_approval(user_id=42)
+
+            self.assertEqual(approval["task_id"], latest_task)
+            self.assertEqual(approval["nonce"], latest_nonce)
+            self.assertIsNone(store.latest_pending_approval(user_id=99))
+
+    def test_fail_interrupted_tasks_only_marks_in_flight_work_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            idle = store.create_task(repo_path="/repo")
+            reviewing = store.create_task(repo_path="/repo")
+            executing = store.create_task(repo_path="/repo")
+            awaiting = store.create_task(repo_path="/repo")
+            done = store.create_task(repo_path="/repo")
+            store.update_task(reviewing, status="REVIEWING")
+            store.update_task(executing, status="EXECUTING")
+            store.update_task(awaiting, status="AWAITING_APPROVAL")
+            store.update_task(done, status="DONE")
+
+            failed = store.fail_interrupted_tasks()
+
+            self.assertEqual(set(failed), {idle, reviewing, executing})
+            self.assertEqual(store.get_task(idle)["status"], "FAILED")
+            self.assertEqual(store.get_task(reviewing)["status"], "FAILED")
+            self.assertEqual(store.get_task(executing)["status"], "FAILED")
+            self.assertEqual(store.get_task(awaiting)["status"], "AWAITING_APPROVAL")
+            self.assertEqual(store.get_task(done)["status"], "DONE")
+
+
+if __name__ == "__main__":
+    unittest.main()

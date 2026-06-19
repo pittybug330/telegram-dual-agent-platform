@@ -1,0 +1,55 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from telegram_dual_agent.worktree import WorktreeManager
+
+
+class WorktreeTests(unittest.TestCase):
+    def test_dirty_repo_gets_isolated_worktree_without_touching_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "app.py").write_text("print('base')\n")
+            self._git(repo, "add", "app.py")
+            self._git(repo, "commit", "-m", "initial")
+            (repo / "app.py").write_text("print('dirty')\n")
+
+            result = WorktreeManager().prepare(repo_path=repo, task_id="abc123")
+
+            self.assertTrue(result.worktree_path.exists())
+            self.assertNotEqual(result.worktree_path, repo)
+            self.assertTrue(result.branch.startswith("codex/task-abc123"))
+            self.assertEqual((repo / "app.py").read_text(), "print('dirty')\n")
+            self.assertEqual((result.worktree_path / "app.py").read_text(), "print('base')\n")
+
+    def test_cleanup_removes_worktree_and_branch_from_main_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "app.py").write_text("print('base')\n")
+            self._git(repo, "add", "app.py")
+            self._git(repo, "commit", "-m", "initial")
+            manager = WorktreeManager()
+            result = manager.prepare(repo_path=repo, task_id="abc123")
+
+            manager.cleanup(repo_path=repo, worktree_path=result.worktree_path, branch=result.branch)
+
+            branches = self._git(repo, "branch", "--list", result.branch)
+            self.assertEqual(branches.strip(), "")
+            self.assertFalse(result.worktree_path.exists())
+
+    def _git(self, cwd, *args):
+        completed = subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return completed.stdout
+
+
+if __name__ == "__main__":
+    unittest.main()

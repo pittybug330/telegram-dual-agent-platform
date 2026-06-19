@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: telegram-agent /path/to/target-repo" >&2
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
+if [ "${1:-}" = "" ]; then
+  usage
+  exit 2
+fi
+
+repo="$1"
+if [ ! -d "$repo" ]; then
+  echo "telegram-agent: target repo does not exist: $repo" >&2
+  exit 2
+fi
+
+repo="$(cd "$repo" && pwd)"
+platform="${TELEGRAM_AGENT_HOME:-$HOME/work/personal/telegram-dual-agent-platform}"
+if [ ! -d "$platform" ]; then
+  echo "telegram-agent: platform directory does not exist: $platform" >&2
+  echo "Set TELEGRAM_AGENT_HOME to the telegram-dual-agent-platform path." >&2
+  exit 2
+fi
+
+cmd=(python3 -m telegram_dual_agent)
+if command -v caffeinate >/dev/null 2>&1; then
+  cmd=(caffeinate -dims "${cmd[@]}")
+fi
+
+env_dir="${TELEGRAM_AGENT_ENV_DIR:-$HOME/work/personal}"
+cd "$platform"
+if command -v direnv >/dev/null 2>&1 && [ -f "$env_dir/.envrc" ]; then
+  exec direnv exec "$env_dir" env "TARGET_REPO_PATH=$repo" "${cmd[@]}"
+fi
+
+export TARGET_REPO_PATH="$repo"
+exec "${cmd[@]}"

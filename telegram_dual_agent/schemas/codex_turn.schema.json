@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["APPROVE", "CHANGES_REQUESTED", "REJECT"]
+    },
+    "text": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": ["string", "null"]
+    }
+  },
+  "required": ["verdict", "text", "session_id"],
+  "additionalProperties": false
+}

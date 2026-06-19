@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# runtime artifacts (event store, transcripts, logs)
+*.sqlite3
+.telegram-dual-agent.sqlite3
+transcripts/
+logs/
+*.log
+
+# macOS
+.DS_Store
+
+# local env / venv
+.venv/
+.env
