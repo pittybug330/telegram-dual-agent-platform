@@ -57,6 +57,16 @@ class HeadlessRuntimeTests(unittest.TestCase):
         argv = runner.calls[0][0]
         self.assertIn("--ignore-user-config", argv)
 
+    def test_codex_prompt_allows_fallback_when_rg_is_unavailable(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        runtime.codex_turn("Review this", {}, mode="review")
+        runtime.codex_turn("Execute this", {}, mode="execute")
+
+        self.assertIn("If rg is unavailable, use grep, find, or ls.", runner.calls[0][0][2])
+        self.assertIn("If rg is unavailable, use grep, find, or ls.", runner.calls[1][0][2])
+
     def test_runtime_uses_configured_binary_paths(self):
         runner = FakeRunner()
         runtime = HeadlessAgentRuntime(

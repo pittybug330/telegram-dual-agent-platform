@@ -25,6 +25,15 @@ class FakeTransport:
         self.sent.append(f"answered:{token}:{callback_query_id}:{text}")
 
 
+class TimeoutTransport(FakeTransport):
+    def __init__(self):
+        super().__init__([])
+
+    def get_updates(self, *, token, offset, timeout):
+        self.offsets.append((token, offset))
+        raise TimeoutError("read operation timed out")
+
+
 class FakeApp:
     def __init__(self):
         self.commands = []
@@ -178,6 +187,26 @@ class TelegramPollingTests(unittest.TestCase):
             poller.poll_once()
 
             self.assertEqual([command.name for command in app.commands], ["approve"])
+
+    def test_poll_once_ignores_transient_timeout_without_advancing_offset(self):
+        transport = TimeoutTransport()
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            store.set_meta("telegram_offset", "10")
+            poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
+
+            poller.poll_once()
+
+            self.assertEqual(store.get_meta("telegram_offset"), "10")
+            self.assertEqual(app.commands, [])
 
 
 if __name__ == "__main__":

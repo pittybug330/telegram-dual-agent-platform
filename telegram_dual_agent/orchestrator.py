@@ -304,6 +304,7 @@ class Orchestrator:
     def _build_planning_prompt(self, task_text: str) -> str:
         return (
             "You are Claude Code acting as planner only. Do not edit files. "
+            "Use repo-relative paths for all file references. Do not use absolute paths. "
             "Return structured fields with status PROPOSING, REVISED, or AGREED.\n\n"
             f"TASK:\n{task_text}"
         )

@@ -158,7 +158,10 @@ class TelegramPoller:
     def _poll_token(self, *, label: str, token: str) -> None:
         offset_key = "telegram_offset" if label == "default" else f"telegram_offset_{label}"
         offset = int(self.store.get_meta(offset_key) or "0")
-        updates = self.adapter.transport.get_updates(token=token, offset=offset, timeout=self.timeout)
+        try:
+            updates = self.adapter.transport.get_updates(token=token, offset=offset, timeout=self.timeout)
+        except TimeoutError:
+            return
         max_seen = offset - 1
         for update in updates:
             max_seen = max(max_seen, int(update.get("update_id", max_seen)))

@@ -18,9 +18,12 @@ CLAUDE_PLANNER_PROMPT = (
 
 CODEX_REVIEWER_PROMPT = (
     "You are Codex in reviewer mode. Use read-only analysis. "
+    "If rg is unavailable, use grep, find, or ls. "
     "Return JSON with verdict, text, and session_id when possible. "
     "End text with VERDICT: APPROVE, VERDICT: CHANGES_REQUESTED, or VERDICT: REJECT as fallback."
 )
+
+CODEX_EXECUTOR_PROMPT = "Execute the approved plan. If rg is unavailable, use grep, find, or ls."
 
 
 class HeadlessAgentRuntime:
@@ -58,7 +61,7 @@ class HeadlessAgentRuntime:
 
     def codex_turn(self, prompt: str, ctx: dict, mode: str) -> dict:
         sandbox = "workspace-write" if mode == "execute" else "read-only"
-        role_prompt = "Execute the approved plan." if mode == "execute" else CODEX_REVIEWER_PROMPT
+        role_prompt = CODEX_EXECUTOR_PROMPT if mode == "execute" else CODEX_REVIEWER_PROMPT
         full_prompt = f"{role_prompt}\n\n{prompt}"
         argv = [
             self.codex_bin,

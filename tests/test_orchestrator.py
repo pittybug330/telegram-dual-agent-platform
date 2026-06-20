@@ -192,6 +192,14 @@ class NoChangesReporter(FakeReporter):
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_planning_prompt_requires_repo_relative_paths(self):
+        orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
+
+        prompt = orchestrator._build_planning_prompt("Add README")
+
+        self.assertIn("relative paths", prompt)
+        self.assertIn("Do not use absolute paths", prompt)
+
     def test_codex_approve_triggers_claude_final_confirmation_before_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")

@@ -2,12 +2,13 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# runtime artifacts (event store, transcripts, logs)
+# runtime artifacts (event store, transcripts, logs, instance lock)
 *.sqlite3
 .telegram-dual-agent.sqlite3
 transcripts/
 logs/
 *.log
+agent.lock
 
 # macOS
 .DS_Store

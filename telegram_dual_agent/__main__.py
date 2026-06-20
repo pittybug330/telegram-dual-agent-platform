@@ -6,6 +6,7 @@ from .app import BackgroundTaskRunner, BotApp
 from .audit import TranscriptWriter
 from .config import AppConfig
 from .headless_runtime import HeadlessAgentRuntime
+from .instance_lock import InstanceLock, default_lock_path
 from .orchestrator import Orchestrator
 from .persistence import EventStore
 from .preflight import PreflightChecker
@@ -16,16 +17,21 @@ from .worktree import WorktreeManager
 
 
 def main() -> int:
-    preflight = PreflightChecker().check()
-    if not preflight.ok:
-        for message in preflight.messages:
-            print(message, file=sys.stderr)
-        return 2
-
     try:
         config = AppConfig.from_env()
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        return 2
+
+    instance_lock = InstanceLock(default_lock_path(config.event_db_path))
+    if not instance_lock.acquire():
+        print("Another instance is already polling; exiting.", file=sys.stderr)
+        return 0
+
+    preflight = PreflightChecker().check()
+    if not preflight.ok:
+        for message in preflight.messages:
+            print(message, file=sys.stderr)
         return 2
 
     store = EventStore(config.event_db_path)

@@ -48,6 +48,8 @@ telegram-agent /absolute/path/to/target-repo
 
 The launcher loads `~/work/personal/.envrc` through `direnv` when available, sets `TARGET_REPO_PATH`, changes into the platform directory, and runs the bot under `caffeinate`.
 
+Only run one agent instance for a given bot token pair. The app takes an `agent.lock` file next to the event database at startup; if another instance is already polling Telegram, the second instance exits before calling Telegram APIs.
+
 ## macOS LaunchAgent
 
 Install the agent as a user LaunchAgent so it starts when you log in and restarts if it exits:
