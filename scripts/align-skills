@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: align-skills [--dry-run] [--force]
+
+Copies selected skills between ~/.claude/skills and ~/.codex/skills.
+Default behavior copies missing targets and skips existing targets.
+
+Options:
+  --dry-run  Print the planned copied/skipped/missing actions without changing files.
+  --force    Replace existing target skill directories.
+EOF
+}
+
+dry_run=0
+force=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      dry_run=1
+      ;;
+    --force)
+      force=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "align-skills: unknown argument: $1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/.." && pwd)"
+
+claude_skills_dir="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
+codex_skills_dir="${CODEX_SKILLS_DIR:-$HOME/.codex/skills}"
+output_dir="${ALIGN_OUTPUT_DIR:-$repo_root}"
+
+claude_to_codex=(
+  careful guard freeze unfreeze
+  investigate review ship land-and-deploy setup-deploy document-release health retro cso context-save context-restore
+  deploy-to-vercel vercel-cli-with-tokens
+  composition-patterns react-best-practices react-native-skills react-view-transitions shadcn-component-discovery shadcn-component-review web-design-guidelines design-taste-frontend design-html design-review design-consultation design-shotgun
+  autoplan plan-ceo-review plan-eng-review plan-design-review office-hours
+  make-pdf book-to-skill rayhouse-6-steps
+)
+
+codex_to_claude=(
+  agent-development command-development hook-development skill-development plugin-structure plugin-settings mcp-integration build-mcp-server build-mcp-app build-mcpb
+  claude-md-improver claude-automation-recommender writing-hookify-rules session-report
+  math-olympiad content-readability-analyzer-agent
+)
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+copied_file="$tmp_dir/copied.tsv"
+skipped_file="$tmp_dir/skipped.tsv"
+missing_file="$tmp_dir/missing.tsv"
+: > "$copied_file"
+: > "$skipped_file"
+: > "$missing_file"
+
+record() {
+  local file="$1"
+  local direction="$2"
+  local name="$3"
+  local src="$4"
+  local dst="$5"
+  printf '%s\t%s\t%s\t%s\n' "$direction" "$name" "$src" "$dst" >> "$file"
+}
+
+copy_skill() {
+  local direction="$1"
+  local src_root="$2"
+  local dst_root="$3"
+  local name="$4"
+  local src="$src_root/$name"
+  local dst="$dst_root/$name"
+
+  if [ ! -d "$src" ] || [ ! -f "$src/SKILL.md" ]; then
+    echo "missing-source $direction $name $src"
+    record "$missing_file" "$direction" "$name" "$src" "$dst"
+    return 0
+  fi
+
+  if [ -e "$dst" ] && [ "$force" -eq 0 ]; then
+    echo "skipped(exists) $direction $name"
+    record "$skipped_file" "$direction" "$name" "$src" "$dst"
+    return 0
+  fi
+
+  echo "copied $direction $name"
+  record "$copied_file" "$direction" "$name" "$src" "$dst"
+  if [ "$dry_run" -eq 1 ]; then
+    return 0
+  fi
+
+  mkdir -p "$dst_root"
+  if [ -e "$dst" ]; then
+    rm -rf "$dst"
+  fi
+  cp -a "$src" "$dst"
+}
+
+for skill in "${claude_to_codex[@]}"; do
+  copy_skill "claude->codex" "$claude_skills_dir" "$codex_skills_dir" "$skill"
+done
+
+for skill in "${codex_to_claude[@]}"; do
+  copy_skill "codex->claude" "$codex_skills_dir" "$claude_skills_dir" "$skill"
+done
+
+if [ "$dry_run" -eq 1 ]; then
+  exit 0
+fi
+
+mkdir -p "$output_dir"
+export CLAUDE_SKILLS_DIR="$claude_skills_dir"
+export CODEX_SKILLS_DIR="$codex_skills_dir"
+export ALIGN_OUTPUT_DIR="$output_dir"
+export ALIGN_COPIED_FILE="$copied_file"
+export ALIGN_SKIPPED_FILE="$skipped_file"
+export ALIGN_MISSING_FILE="$missing_file"
+
+python3 <<'PY'
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+
+def read_rows(path: str) -> list[tuple[str, str, str, str]]:
+    rows = []
+    text = Path(path).read_text() if Path(path).exists() else ""
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4:
+            rows.append((parts[0], parts[1], parts[2], parts[3]))
+    return rows
+
+
+def frontmatter_description(skill_md: Path) -> str:
+    try:
+        lines = skill_md.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    if not lines or lines[0].strip() != "---":
+        return ""
+    body: list[str] = []
+    in_description_block = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if in_description_block:
+            if line.startswith((" ", "\t")) or not line.strip():
+                body.append(line.strip())
+                continue
+            break
+        if line.startswith("description:"):
+            value = line.split(":", 1)[1].strip().strip('"').strip("'")
+            if value in {"|", ">"}:
+                in_description_block = True
+                continue
+            body.append(value)
+            break
+    description = " ".join(part for part in body if part).strip()
+    if not description:
+        return ""
+    match = re.search(r"^(.+?[。.!?])(?:\s|$)", description)
+    if match:
+        description = match.group(1)
+    if len(description) > 120:
+        description = description[:117].rstrip() + "..."
+    return description.replace("|", "\\|")
+
+
+def scan_skills(root: Path) -> dict[str, str]:
+    found = {}
+    if not root.is_dir():
+        return found
+    for path in sorted(root.iterdir()):
+        skill_md = path / "SKILL.md"
+        if path.is_dir() and skill_md.is_file():
+            found[path.name] = frontmatter_description(skill_md)
+    return found
+
+
+def platform_references(skill_md: Path) -> list[str]:
+    try:
+        text = skill_md.read_text(errors="replace")
+    except OSError:
+        return []
+    checks = {
+        "Skill tool": r"\bSkill tool\b|\bSkill\b",
+        "TodoWrite": r"\bTodoWrite\b",
+        "slash command": r"(^|\s)/[A-Za-z][A-Za-z0-9_-]+",
+        "gstack/browse": r"gstack/browse",
+        "Claude Code": r"Claude Code",
+    }
+    return [label for label, pattern in checks.items() if re.search(pattern, text)]
+
+
+def markdown_rows(title: str, action: str, rows: list[tuple[str, str, str, str]]) -> list[str]:
+    lines = [f"## {title}", "", "| action | direction | skill | source | target |", "|---|---|---|---|---|"]
+    if not rows:
+        lines.append(f"| {action} | - | - | - | - |")
+    else:
+        for direction, name, src, dst in rows:
+            lines.append(f"| {action} | {direction} | {name} | `{src}` | `{dst}` |")
+    lines.append("")
+    return lines
+
+
+claude_root = Path(os.environ["CLAUDE_SKILLS_DIR"])
+codex_root = Path(os.environ["CODEX_SKILLS_DIR"])
+output_root = Path(os.environ["ALIGN_OUTPUT_DIR"])
+copied = read_rows(os.environ["ALIGN_COPIED_FILE"])
+skipped = read_rows(os.environ["ALIGN_SKIPPED_FILE"])
+missing = read_rows(os.environ["ALIGN_MISSING_FILE"])
+
+claude_skills = scan_skills(claude_root)
+codex_skills = scan_skills(codex_root)
+all_names = sorted(set(claude_skills) | set(codex_skills))
+
+index_lines = [
+    "# Skills Index",
+    "",
+    "| skill | description | available in |",
+    "|---|---|---|",
+]
+for name in all_names:
+    description = claude_skills.get(name) or codex_skills.get(name) or ""
+    if name in claude_skills and name in codex_skills:
+        available = "both"
+    elif name in claude_skills:
+        available = "claude"
+    else:
+        available = "codex"
+    index_lines.append(f"| {name} | {description} | {available} |")
+index_lines.append("")
+(output_root / "skills-index.md").write_text("\n".join(index_lines))
+
+report_lines = ["# Skills Alignment Report", ""]
+report_lines += markdown_rows("Copied", "copied", copied)
+report_lines += markdown_rows("Skipped Exists", "skipped(exists)", skipped)
+report_lines += markdown_rows("Missing Source", "missing-source", missing)
+
+report_lines += [
+    "## Copied Skills With Platform-Specific References",
+    "",
+    "| direction | skill | references |",
+    "|---|---|---|",
+]
+platform_rows = []
+for direction, name, _src, dst in copied:
+    refs = platform_references(Path(dst) / "SKILL.md")
+    if refs:
+        platform_rows.append((direction, name, ", ".join(refs)))
+if platform_rows:
+    for direction, name, refs in platform_rows:
+        report_lines.append(f"| {direction} | {name} | platform-specific references: {refs} |")
+else:
+    report_lines.append("| - | - | - |")
+report_lines.append("")
+(output_root / "SKILLS-ALIGNMENT-REPORT.md").write_text("\n".join(report_lines))
+PY
