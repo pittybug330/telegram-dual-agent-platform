@@ -37,6 +37,78 @@ class MainTests(unittest.TestCase):
             self.assertIn("Another instance is already polling; exiting.", stderr.getvalue())
             lock.release()
 
+    def test_main_wires_skill_catalog_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            index_path = Path(tmp) / "skills-index.md"
+            env = {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "EVENT_DB_PATH": str(db_path),
+                "SKILLS_INDEX_PATH": str(index_path),
+                "CLAUDE_SKILLS_DIR": str(Path(tmp) / "claude"),
+                "CODEX_SKILLS_DIR": str(Path(tmp) / "codex"),
+                "MAX_SKILLS": "2",
+                "MAX_SKILL_BYTES": "512",
+            }
+            captured = {}
+
+            class FakeSkillCatalog:
+                def __init__(self, *args, **kwargs):
+                    captured["catalog_args"] = args
+                    captured["catalog_kwargs"] = kwargs
+
+            def fake_orchestrator(*args, **kwargs):
+                captured["skill_catalog"] = kwargs["skill_catalog"]
+                return object()
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main_module.PreflightChecker, "check", return_value=type("Check", (), {"ok": True, "messages": []})()),
+                patch.object(main_module, "SkillCatalog", FakeSkillCatalog, create=True),
+                patch.object(main_module, "Orchestrator", side_effect=fake_orchestrator),
+                patch.object(main_module.TelegramPoller, "run_forever", return_value=None),
+            ):
+                exit_code = main_module.main()
+
+            self.assertEqual(exit_code, 0)
+            self.assertIsInstance(captured["skill_catalog"], FakeSkillCatalog)
+            self.assertEqual(captured["catalog_args"], (str(index_path), str(Path(tmp) / "claude"), str(Path(tmp) / "codex")))
+            self.assertEqual(captured["catalog_kwargs"], {"max_skills": 2, "max_skill_bytes": 512})
+
+    def test_main_does_not_create_skill_catalog_when_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            env = {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "EVENT_DB_PATH": str(db_path),
+                "SKILLS_ENABLED": "off",
+            }
+            captured = {}
+
+            def fake_orchestrator(*args, **kwargs):
+                captured["skill_catalog"] = kwargs["skill_catalog"]
+                return object()
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main_module.PreflightChecker, "check", return_value=type("Check", (), {"ok": True, "messages": []})()),
+                patch.object(main_module, "SkillCatalog", side_effect=AssertionError("SkillCatalog should not be created"), create=True),
+                patch.object(main_module, "Orchestrator", side_effect=fake_orchestrator),
+                patch.object(main_module.TelegramPoller, "run_forever", return_value=None),
+            ):
+                exit_code = main_module.main()
+
+            self.assertEqual(exit_code, 0)
+            self.assertIsNone(captured["skill_catalog"])
+
 
 if __name__ == "__main__":
     unittest.main()

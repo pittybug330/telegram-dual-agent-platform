@@ -18,9 +18,11 @@ class FakeRuntime:
         }
         self.modes = []
         self.prompts = []
+        self.claude_prompts = []
         self.executed = False
 
     def claude_turn(self, prompt, ctx):
+        self.claude_prompts.append(prompt)
         return self.claude_outputs.pop(0)
 
     def codex_turn(self, prompt, ctx, mode):
@@ -191,6 +193,21 @@ class NoChangesReporter(FakeReporter):
         return False
 
 
+class FakeSkillCatalog:
+    def __init__(self, prompt_list="- careful: Safety guardrails", resolved=None, dropped=None):
+        self.prompt_list = prompt_list
+        self.resolved = resolved if resolved is not None else [{"name": "careful", "body": "Careful body"}]
+        self.dropped = dropped if dropped is not None else []
+        self.requested_names = []
+
+    def list_for_prompt(self):
+        return self.prompt_list
+
+    def resolve(self, names):
+        self.requested_names.append(list(names))
+        return list(self.resolved), list(self.dropped)
+
+
 class OrchestratorTests(unittest.TestCase):
     def test_planning_prompt_requires_repo_relative_paths(self):
         orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
@@ -199,6 +216,16 @@ class OrchestratorTests(unittest.TestCase):
 
         self.assertIn("relative paths", prompt)
         self.assertIn("Do not use absolute paths", prompt)
+
+    def test_planning_prompt_lists_available_skills_when_catalog_exists(self):
+        catalog = FakeSkillCatalog(prompt_list="- careful: Safety guardrails")
+        orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger(), skill_catalog=catalog)
+
+        prompt = orchestrator._build_planning_prompt("Add README")
+
+        self.assertIn("AVAILABLE SKILLS", prompt)
+        self.assertIn("pick the 0-3 most relevant by EXACT name", prompt)
+        self.assertIn("- careful: Safety guardrails", prompt)
 
     def test_codex_approve_triggers_claude_final_confirmation_before_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -492,6 +519,98 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("Add hello world to README.md", execute_prompts[0])
             self.assertIn("Agreed final plan: create README.md with hello world", execute_prompts[0])
             self.assertIn("Approved README plan", execute_prompts[0])
+
+    def test_selected_skill_is_injected_into_review_and_execute_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {"status": "AGREED", "skills": ["careful"]},
+                        "text": "Use a safe plan",
+                        "session_id": "c1",
+                    },
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            catalog = FakeSkillCatalog(resolved=[{"name": "careful", "body": "Careful body"}])
+            orchestrator = Orchestrator(store, runtime, messenger, skill_catalog=catalog)
+
+            task_id = orchestrator.start_task("/repo", "Build it carefully", user_id=42)
+            orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            review_prompt = [prompt for mode, prompt in runtime.prompts if mode == "review"][0]
+            execute_prompt = [prompt for mode, prompt in runtime.prompts if mode == "execute"][0]
+            self.assertIn("RELEVANT SKILLS", review_prompt)
+            self.assertIn("=== SKILL: careful ===", review_prompt)
+            self.assertIn("Careful body", review_prompt)
+            self.assertIn("RELEVANT SKILLS", execute_prompt)
+            self.assertIn("Careful body", execute_prompt)
+            self.assertEqual(catalog.requested_names, [["careful"]])
+            skill_events = [event for event in store.list_events(task_id) if event["type"] == "skill_selection"]
+            self.assertEqual(skill_events[0]["payload"]["selected_skills"], ["careful"])
+
+    def test_missing_selected_skill_is_dropped_without_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {"status": "AGREED", "skills": ["missing"]},
+                        "text": "Plan",
+                        "session_id": "c1",
+                    },
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            catalog = FakeSkillCatalog(resolved=[], dropped=["missing"])
+            orchestrator = Orchestrator(store, runtime, messenger, skill_catalog=catalog)
+
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(any("RELEVANT SKILLS" in prompt for _, prompt in runtime.prompts))
+            warn_events = [event for event in store.list_events(task_id) if event["type"] == "warn"]
+            self.assertEqual(warn_events[0]["payload"]["dropped_skills"], ["missing"])
+
+    def test_empty_skill_selection_does_not_inject_skill_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {"status": "AGREED", "skills": []},
+                        "text": "Plan",
+                        "session_id": "c1",
+                    },
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger, skill_catalog=FakeSkillCatalog())
+
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(any("RELEVANT SKILLS" in prompt for _, prompt in runtime.prompts))
+
+    def test_catalog_none_keeps_prompts_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED", "skills": ["careful"]}, "text": "Plan", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger, skill_catalog=None)
+
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertNotIn("AVAILABLE SKILLS", runtime.claude_prompts[0])
+            self.assertFalse(any("RELEVANT SKILLS" in prompt for _, prompt in runtime.prompts))
 
     def test_approval_without_any_diff_does_not_mark_task_done(self):
         with tempfile.TemporaryDirectory() as tmp:

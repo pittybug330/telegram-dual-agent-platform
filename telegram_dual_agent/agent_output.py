@@ -18,12 +18,16 @@ class AgentOutput:
 
 
 def parse_claude_output(output: str) -> AgentOutput:
-    return _parse_agent_output(
+    parsed = _parse_agent_output(
         output,
         field_name="status",
         allowed=CLAUDE_STATUSES,
         sentinel_pattern=r"^STATUS:\s*([A-Z_]+)\s*$",
+        extra_top_level_fields={"skills"},
     )
+    fields = dict(parsed.fields)
+    fields["skills"] = _normalize_skills(fields.get("skills"))
+    return AgentOutput(fields=fields, text=parsed.text, session_id=parsed.session_id)
 
 
 def parse_codex_output(output: str) -> AgentOutput:
@@ -41,6 +45,7 @@ def _parse_agent_output(
     field_name: str,
     allowed: set[str],
     sentinel_pattern: str,
+    extra_top_level_fields: set[str] | None = None,
 ) -> AgentOutput:
     stripped = output.strip()
     try:
@@ -55,6 +60,9 @@ def _parse_agent_output(
             fields.update({key: value for key, value in structured.items() if key != "text"})
         if field_name in raw:
             fields[field_name] = raw[field_name]
+        for key in extra_top_level_fields or set():
+            if key in raw:
+                fields[key] = raw[key]
         if field_name in fields:
             _validate_value(field_name, str(fields[field_name]), allowed)
         text = str(
@@ -73,6 +81,12 @@ def _parse_agent_output(
     value = match.group(1)
     _validate_value(field_name, value, allowed)
     return AgentOutput(fields={field_name: value}, text=output)
+
+
+def _normalize_skills(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
 
 
 def _validate_value(field_name: str, value: str, allowed: set[str]) -> None:

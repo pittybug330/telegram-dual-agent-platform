@@ -16,14 +16,30 @@ class AgentOutputTests(unittest.TestCase):
     def test_claude_parses_structured_output_from_cli_result_wrapper(self):
         output = (
             '{"type":"result","result":"","session_id":"claude-1",'
-            '"structured_output":{"status":"PROPOSING","text":"Plan text\\nSTATUS: PROPOSING"}}'
+            '"structured_output":{"status":"PROPOSING","text":"Plan text\\nSTATUS: PROPOSING","skills":["careful"]}}'
         )
 
         parsed = parse_claude_output(output)
 
         self.assertEqual(parsed.fields["status"], "PROPOSING")
+        self.assertEqual(parsed.fields["skills"], ["careful"])
         self.assertEqual(parsed.text, "Plan text\nSTATUS: PROPOSING")
         self.assertEqual(parsed.session_id, "claude-1")
+
+    def test_claude_parses_top_level_skills_into_fields(self):
+        output = '{"status":"PROPOSING","skills":["review"],"text":"Plan","session_id":"claude-1"}'
+
+        parsed = parse_claude_output(output)
+
+        self.assertEqual(parsed.fields["status"], "PROPOSING")
+        self.assertEqual(parsed.fields["skills"], ["review"])
+
+    def test_claude_defaults_missing_skills_to_empty_list(self):
+        output = '{"status":"AGREED","text":"Done","session_id":"claude-1"}'
+
+        parsed = parse_claude_output(output)
+
+        self.assertEqual(parsed.fields["skills"], [])
 
     def test_codex_parses_structured_output_from_cli_result_wrapper(self):
         output = (

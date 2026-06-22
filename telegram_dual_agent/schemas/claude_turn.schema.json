@@ -8,6 +8,12 @@
     "text": {
       "type": "string"
     },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "session_id": {
       "type": ["string", "null"]
     }

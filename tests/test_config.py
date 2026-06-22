@@ -1,6 +1,9 @@
 import unittest
+from pathlib import Path
 
 from telegram_dual_agent.config import AppConfig
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ConfigTests(unittest.TestCase):
@@ -19,6 +22,36 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.owner_user_id, 42)
         self.assertEqual(config.chat_id, 100)
         self.assertEqual(config.repo_path, "/repo")
+        self.assertTrue(config.skills_enabled)
+        self.assertEqual(config.skills_index_path, str(REPO_ROOT / "skills-index.md"))
+        self.assertEqual(config.claude_skills_dir, str(Path.home() / ".claude" / "skills"))
+        self.assertEqual(config.codex_skills_dir, str(Path.home() / ".codex" / "skills"))
+        self.assertEqual(config.max_skills, 3)
+        self.assertEqual(config.max_skill_bytes, 6144)
+
+    def test_config_loads_skill_settings_from_environment(self):
+        config = AppConfig.from_env(
+            {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "SKILLS_ENABLED": "off",
+                "SKILLS_INDEX_PATH": "/skills/index.md",
+                "CLAUDE_SKILLS_DIR": "/claude/skills",
+                "CODEX_SKILLS_DIR": "/codex/skills",
+                "MAX_SKILLS": "2",
+                "MAX_SKILL_BYTES": "1024",
+            }
+        )
+
+        self.assertFalse(config.skills_enabled)
+        self.assertEqual(config.skills_index_path, "/skills/index.md")
+        self.assertEqual(config.claude_skills_dir, "/claude/skills")
+        self.assertEqual(config.codex_skills_dir, "/codex/skills")
+        self.assertEqual(config.max_skills, 2)
+        self.assertEqual(config.max_skill_bytes, 1024)
 
     def test_config_reports_missing_environment_keys(self):
         with self.assertRaisesRegex(ValueError, "TELEGRAM_CHAT_ID"):

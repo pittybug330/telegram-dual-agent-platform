@@ -16,6 +16,7 @@ class Orchestrator:
         process_registry=None,
         transcript_writer=None,
         reporter=None,
+        skill_catalog=None,
     ):
         self.store = store
         self.runtime = runtime
@@ -25,6 +26,7 @@ class Orchestrator:
         self.process_registry = process_registry
         self.transcript_writer = transcript_writer
         self.reporter = reporter
+        self.skill_catalog = skill_catalog
         self._task_gate_lock = threading.Lock()
         self._discussion_locks: dict[str, threading.Lock] = {}
 
@@ -200,11 +202,12 @@ class Orchestrator:
     def _run_discussion(self, task_id: str, task_text: str, *, user_id: int) -> None:
         claude_result = self.runtime.claude_turn(self._build_planning_prompt(task_text), self._context(task_id))
         self._record_agent_turn(task_id, "claude", "plan", claude_result)
+        self._record_skill_selection(task_id, claude_result)
         self.store.update_task(task_id, status="REVIEWING")
 
         last_prompt = claude_result["text"]
         for round_number in range(1, self.max_rounds + 1):
-            codex_result = self.runtime.codex_turn(last_prompt, self._context(task_id), mode="review")
+            codex_result = self.runtime.codex_turn(self._with_skill_block(task_id, last_prompt), self._context(task_id), mode="review")
             self._record_agent_turn(task_id, "codex", "review", codex_result)
             self.store.update_task(task_id, rounds=round_number)
 
@@ -302,11 +305,21 @@ class Orchestrator:
             return lock
 
     def _build_planning_prompt(self, task_text: str) -> str:
-        return (
+        prompt = (
             "You are Claude Code acting as planner only. Do not edit files. "
             "Use repo-relative paths for all file references. Do not use absolute paths. "
             "Return structured fields with status PROPOSING, REVISED, or AGREED.\n\n"
             f"TASK:\n{task_text}"
+        )
+        if self.skill_catalog is None:
+            return prompt
+        skills = self.skill_catalog.list_for_prompt()
+        if not skills:
+            return prompt
+        return (
+            f"{prompt}\n\n"
+            'AVAILABLE SKILLS (pick the 0-3 most relevant by EXACT name; if none apply, return an empty list in the "skills" field):\n'
+            f"{skills}"
         )
 
     def _build_final_confirmation_prompt(self, codex_text: str) -> str:
@@ -321,7 +334,7 @@ class Orchestrator:
         human_plan = _last_event_text(events, actor="human", event_type="plan")
         claude_plan = _last_event_text(events, actor="claude")
         codex_review = _last_event_text(events, actor="codex", event_type="review")
-        return (
+        prompt = (
             "Execute the approved plan in workspace-write mode. "
             "Make the requested file changes directly in this repository. "
             "If you cannot make the changes, return CHANGES_REQUESTED and explain why. "
@@ -331,6 +344,54 @@ class Orchestrator:
             f"APPROVED CLAUDE PLAN:\n{claude_plan or '(missing)'}\n\n"
             f"CODEX REVIEW / APPROVAL:\n{codex_review or '(missing)'}"
         )
+        return self._with_skill_block(task_id, prompt)
+
+    def _record_skill_selection(self, task_id: str, claude_result: dict[str, Any]) -> None:
+        if self.skill_catalog is None:
+            return
+        fields = claude_result.get("fields") if isinstance(claude_result, dict) else {}
+        names = fields.get("skills") if isinstance(fields, dict) else []
+        skill_names = [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+        skills, dropped = self.skill_catalog.resolve(skill_names) if skill_names else ([], [])
+        self._append_event(
+            task_id,
+            actor="system",
+            event_type="skill_selection",
+            payload={
+                "selected_skills": [skill["name"] for skill in skills],
+                "dropped_skills": dropped,
+                "skills": skills,
+            },
+        )
+        if dropped:
+            self._append_event(
+                task_id,
+                actor="system",
+                event_type="warn",
+                payload={"dropped_skills": dropped, "reason": "unresolved_or_over_limit_skills"},
+            )
+
+    def _with_skill_block(self, task_id: str, prompt: str) -> str:
+        skills = self._selected_skill_docs(task_id)
+        if not skills:
+            return prompt
+        skill_text = "\n\n".join(
+            f"=== SKILL: {skill['name']} ===\n{skill['body']}" for skill in skills
+        )
+        return f"RELEVANT SKILLS - follow this guidance:\n\n{skill_text}\n\n{prompt}"
+
+    def _selected_skill_docs(self, task_id: str) -> list[dict[str, str]]:
+        for event in reversed(self.store.list_events(task_id)):
+            if event["actor"] == "system" and event["type"] == "skill_selection":
+                skills = event["payload"].get("skills", [])
+                if not isinstance(skills, list):
+                    return []
+                return [
+                    {"name": item["name"], "body": item["body"]}
+                    for item in skills
+                    if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("body"), str)
+                ]
+        return []
 
 
 def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: str | None = None) -> str:

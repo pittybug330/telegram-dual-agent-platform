@@ -14,6 +14,8 @@ REQUIRED_CONFIG_KEYS = (
     "TARGET_REPO_PATH",
 )
 
+DEFAULT_SKILLS_INDEX_PATH = Path(__file__).resolve().parents[1] / "skills-index.md"
+
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -26,6 +28,12 @@ class AppConfig:
     claude_bin: str = "claude"
     codex_bin: str = "codex"
     max_rounds: int = 6
+    skills_enabled: bool = True
+    skills_index_path: str = str(DEFAULT_SKILLS_INDEX_PATH)
+    claude_skills_dir: str = str(Path.home() / ".claude" / "skills")
+    codex_skills_dir: str = str(Path.home() / ".codex" / "skills")
+    max_skills: int = 3
+    max_skill_bytes: int = 6144
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AppConfig":
@@ -43,4 +51,14 @@ class AppConfig:
             claude_bin=str(source.get("CLAUDE_BIN") or "claude"),
             codex_bin=str(source.get("CODEX_BIN") or "codex"),
             max_rounds=int(source.get("MAX_ROUNDS", "6")),
+            skills_enabled=_truthy(source.get("SKILLS_ENABLED", "true")),
+            skills_index_path=str(source.get("SKILLS_INDEX_PATH") or DEFAULT_SKILLS_INDEX_PATH),
+            claude_skills_dir=str(source.get("CLAUDE_SKILLS_DIR") or Path.home() / ".claude" / "skills"),
+            codex_skills_dir=str(source.get("CODEX_SKILLS_DIR") or Path.home() / ".codex" / "skills"),
+            max_skills=int(source.get("MAX_SKILLS", "3")),
+            max_skill_bytes=int(source.get("MAX_SKILL_BYTES", "6144")),
         )
+
+
+def _truthy(value: str) -> bool:
+    return value.strip().lower() not in {"0", "false", "no", "off"}
