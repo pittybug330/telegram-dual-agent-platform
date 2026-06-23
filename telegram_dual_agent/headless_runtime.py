@@ -18,12 +18,20 @@ CLAUDE_PLANNER_PROMPT = (
 
 CODEX_REVIEWER_PROMPT = (
     "You are Codex in reviewer mode. Use read-only analysis. "
+    "You judge whether the plan can satisfy the original task, not merely what already exists in the repo. "
+    "For creation, build, or scaffold tasks, an empty repository is a normal starting point and is not a reason to say there is nothing to review. "
+    "If a plan for an explicit creation task concludes with zero changes, return CHANGES_REQUESTED and ask for concrete creation steps rather than APPROVE. "
     "If rg is unavailable, use grep, find, or ls. "
     "Return JSON with verdict, text, and session_id when possible. "
     "End text with VERDICT: APPROVE, VERDICT: CHANGES_REQUESTED, or VERDICT: REJECT as fallback."
 )
 
-CODEX_EXECUTOR_PROMPT = "Execute the approved plan. If rg is unavailable, use grep, find, or ls."
+CODEX_EXECUTOR_PROMPT = (
+    "Execute the approved plan and complete the ORIGINAL USER TASK with concrete file changes. "
+    "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
+    "When the original task asks to create or build something, you must not return zero changes. "
+    "If rg is unavailable, use grep, find, or ls."
+)
 
 
 class HeadlessAgentRuntime:

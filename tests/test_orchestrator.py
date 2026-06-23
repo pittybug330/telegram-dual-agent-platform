@@ -217,6 +217,16 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("relative paths", prompt)
         self.assertIn("Do not use absolute paths", prompt)
 
+    def test_planning_prompt_treats_empty_repo_as_creation_starting_point(self):
+        orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
+
+        prompt = orchestrator._build_planning_prompt("Create a travel blog project")
+
+        self.assertIn("creation, build, or scaffold tasks", prompt)
+        self.assertIn("empty or sparse repository is a normal starting point", prompt)
+        self.assertIn("must list the concrete files and directories to add", prompt)
+        self.assertIn("never conclude that no changes are needed because the repository is empty", prompt)
+
     def test_planning_prompt_lists_available_skills_when_catalog_exists(self):
         catalog = FakeSkillCatalog(prompt_list="- careful: Safety guardrails")
         orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger(), skill_catalog=catalog)
@@ -519,6 +529,25 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("Add hello world to README.md", execute_prompts[0])
             self.assertIn("Agreed final plan: create README.md with hello world", execute_prompts[0])
             self.assertIn("Approved README plan", execute_prompts[0])
+
+    def test_execution_prompt_prevents_creation_task_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.append_event(
+                task_id,
+                actor="human",
+                event_type="plan",
+                payload={"text": "Create a travel blog project"},
+            )
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            prompt = orchestrator._build_execution_prompt(task_id)
+
+            self.assertIn("complete the ORIGINAL USER TASK", prompt)
+            self.assertIn("empty repository is a normal starting point", prompt)
+            self.assertIn("must not return zero changes", prompt)
+            self.assertIn("create the files needed to satisfy the original task", prompt)
 
     def test_selected_skill_is_injected_into_review_and_execute_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:

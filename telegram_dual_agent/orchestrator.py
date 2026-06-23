@@ -308,7 +308,10 @@ class Orchestrator:
         prompt = (
             "You are Claude Code acting as planner only. Do not edit files. "
             "Use repo-relative paths for all file references. Do not use absolute paths. "
-            "Return structured fields with status PROPOSING, REVISED, or AGREED.\n\n"
+            "Return structured fields with status PROPOSING, REVISED, or AGREED. "
+            "For creation, build, or scaffold tasks, an empty or sparse repository is a normal starting point. "
+            "The plan must list the concrete files and directories to add; "
+            "never conclude that no changes are needed because the repository is empty.\n\n"
             f"TASK:\n{task_text}"
         )
         if self.skill_catalog is None:
@@ -336,6 +339,10 @@ class Orchestrator:
         codex_review = _last_event_text(events, actor="codex", event_type="review")
         prompt = (
             "Execute the approved plan in workspace-write mode. "
+            "Use the ORIGINAL USER TASK as the source of truth and complete the ORIGINAL USER TASK with concrete file changes. "
+            "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
+            "When the original task asks to create or build something, you must not return zero changes; "
+            "even if the approved plan is vague, create the files needed to satisfy the original task. "
             "Make the requested file changes directly in this repository. "
             "If you cannot make the changes, return CHANGES_REQUESTED and explain why. "
             "Report changed files, tests, and remaining risks.\n\n"

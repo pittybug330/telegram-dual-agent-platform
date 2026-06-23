@@ -1,6 +1,6 @@
 import unittest
 
-from telegram_dual_agent.headless_runtime import HeadlessAgentRuntime
+from telegram_dual_agent.headless_runtime import CODEX_EXECUTOR_PROMPT, CODEX_REVIEWER_PROMPT, HeadlessAgentRuntime
 from telegram_dual_agent.processes import ProcessRegistry
 
 
@@ -66,6 +66,17 @@ class HeadlessRuntimeTests(unittest.TestCase):
 
         self.assertIn("If rg is unavailable, use grep, find, or ls.", runner.calls[0][0][2])
         self.assertIn("If rg is unavailable, use grep, find, or ls.", runner.calls[1][0][2])
+
+    def test_codex_reviewer_prompt_frames_creation_tasks_against_original_task(self):
+        self.assertIn("judge whether the plan can satisfy the original task", CODEX_REVIEWER_PROMPT)
+        self.assertIn("empty repository is a normal starting point", CODEX_REVIEWER_PROMPT)
+        self.assertIn("return CHANGES_REQUESTED", CODEX_REVIEWER_PROMPT)
+        self.assertIn("rather than APPROVE", CODEX_REVIEWER_PROMPT)
+
+    def test_codex_executor_prompt_prevents_creation_task_noop(self):
+        self.assertIn("complete the ORIGINAL USER TASK", CODEX_EXECUTOR_PROMPT)
+        self.assertIn("empty repository is a normal starting point", CODEX_EXECUTOR_PROMPT)
+        self.assertIn("must not return zero changes", CODEX_EXECUTOR_PROMPT)
 
     def test_runtime_uses_configured_binary_paths(self):
         runner = FakeRunner()
