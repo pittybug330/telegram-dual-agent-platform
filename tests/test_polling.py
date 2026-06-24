@@ -1,9 +1,16 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
 
 from telegram_dual_agent.persistence import EventStore
-from telegram_dual_agent.telegram_adapter import TelegramAdapter, TelegramPoller
+from telegram_dual_agent.telegram_adapter import (
+    TelegramAdapter,
+    TelegramPoller,
+    TelegramPollingConflict,
+    TelegramTransientError,
+)
 
 
 class FakeTransport:
@@ -34,6 +41,24 @@ class TimeoutTransport(FakeTransport):
         raise TimeoutError("read operation timed out")
 
 
+class ConflictTransport(FakeTransport):
+    def __init__(self):
+        super().__init__([])
+
+    def get_updates(self, *, token, offset, timeout):
+        self.offsets.append((token, offset))
+        raise TelegramPollingConflict("another poller is using this bot token")
+
+
+class TransientTransport(FakeTransport):
+    def __init__(self):
+        super().__init__([])
+
+    def get_updates(self, *, token, offset, timeout):
+        self.offsets.append((token, offset))
+        raise TelegramTransientError("telegram is temporarily unavailable")
+
+
 class FakeApp:
     def __init__(self):
         self.commands = []
@@ -61,7 +86,8 @@ class TelegramPollingTests(unittest.TestCase):
             store = EventStore(Path(tmp) / "events.sqlite3")
             poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
 
-            poller.poll_once()
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
 
             self.assertEqual([command.name for command in app.commands], ["status"])
             self.assertEqual(store.get_meta("telegram_offset"), "12")
@@ -100,7 +126,8 @@ class TelegramPollingTests(unittest.TestCase):
                 tokens={"claude": "claude-token", "codex": "codex-token"},
             )
 
-            poller.poll_once()
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
 
             self.assertEqual([command.name for command in app.commands], ["status", "approve"])
             self.assertEqual(store.get_meta("telegram_offset_claude"), "11")
@@ -139,7 +166,8 @@ class TelegramPollingTests(unittest.TestCase):
                 tokens={"claude": "claude-token", "codex": "codex-token"},
             )
 
-            poller.poll_once()
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
 
             self.assertEqual([command.name for command in app.commands], ["task", "approve"])
             self.assertIn("answered:codex-token:cb-1:Received", transport.sent)
@@ -204,6 +232,57 @@ class TelegramPollingTests(unittest.TestCase):
             poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
 
             poller.poll_once()
+
+            self.assertEqual(store.get_meta("telegram_offset"), "10")
+            self.assertEqual(app.commands, [])
+
+    def test_poll_once_backs_off_for_transient_telegram_errors_without_advancing_offset(self):
+        transport = TransientTransport()
+        sleeps = []
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            store.set_meta("telegram_offset", "10")
+            poller = TelegramPoller(
+                adapter=adapter,
+                app=app,
+                store=store,
+                token="claude-token",
+                sleep=sleeps.append,
+                backoff_seconds=2,
+            )
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
+
+            self.assertEqual(sleeps, [2])
+            self.assertEqual(store.get_meta("telegram_offset"), "10")
+            self.assertEqual(app.commands, [])
+
+    def test_conflict_stops_run_forever_cleanly_before_advancing_offset(self):
+        transport = ConflictTransport()
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            store.set_meta("telegram_offset", "10")
+            poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.run_forever()
 
             self.assertEqual(store.get_meta("telegram_offset"), "10")
             self.assertEqual(app.commands, [])

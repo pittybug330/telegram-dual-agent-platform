@@ -52,6 +52,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.codex_skills_dir, "/codex/skills")
         self.assertEqual(config.max_skills, 2)
         self.assertEqual(config.max_skill_bytes, 1024)
+        self.assertEqual(config.event_db_path, str(Path.home() / ".telegram-dual-agent" / "events.sqlite3"))
+
+    def test_config_can_set_state_dir_for_default_event_database(self):
+        config = AppConfig.from_env(
+            {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "TELEGRAM_AGENT_STATE_DIR": "/state",
+            }
+        )
+
+        self.assertEqual(config.event_db_path, "/state/events.sqlite3")
 
     def test_config_reports_missing_environment_keys(self):
         with self.assertRaisesRegex(ValueError, "TELEGRAM_CHAT_ID"):

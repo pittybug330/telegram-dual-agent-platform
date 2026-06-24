@@ -3,6 +3,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from .prompting import LANGUAGE_INSTRUCTION
+
 
 class Orchestrator:
     def __init__(
@@ -65,71 +67,74 @@ class Orchestrator:
 
         self.store.record_approval(task_id=task_id, nonce=nonce, user_id=user_id, decision="approve")
         self._append_event(task_id, actor="human", event_type="approve", payload={"user_id": user_id})
-        self.store.update_task(task_id, status="EXECUTING")
-
-        execution_runtime = self.runtime
-        report_repo_path = None
-        if self.worktree_manager is not None:
-            task = self.store.get_task(task_id)
-            worktree = self.worktree_manager.prepare(repo_path=task["repo_path"], task_id=task_id)
-            report_repo_path = str(worktree.worktree_path)
-            self.store.update_task(
-                task_id,
-                worktree_path=str(worktree.worktree_path),
-                branch=worktree.branch,
-            )
-            if getattr(worktree, "was_dirty", False):
-                self.messenger.post_system_message(
-                    "Target repo is dirty; executing from an isolated worktree based on HEAD."
-                )
-            if hasattr(self.runtime, "for_repo"):
-                execution_runtime = self.runtime.for_repo(worktree.worktree_path)
-        if self._is_aborted(task_id):
-            return False
-
         try:
-            result = execution_runtime.codex_turn(self._build_execution_prompt(task_id), self._context(task_id), mode="execute")
-        except Exception:
+            self.store.update_task(task_id, status="EXECUTING")
+
+            execution_runtime = self.runtime
+            report_repo_path = None
+            if self.worktree_manager is not None:
+                task = self.store.get_task(task_id)
+                worktree = self.worktree_manager.prepare(repo_path=task["repo_path"], task_id=task_id)
+                report_repo_path = str(worktree.worktree_path)
+                self.store.update_task(
+                    task_id,
+                    worktree_path=str(worktree.worktree_path),
+                    branch=worktree.branch,
+                )
+                if getattr(worktree, "was_dirty", False):
+                    self.messenger.post_system_message(
+                        "Target repo is dirty; executing from an isolated worktree based on HEAD."
+                    )
+                if hasattr(self.runtime, "for_repo"):
+                    execution_runtime = self.runtime.for_repo(worktree.worktree_path)
             if self._is_aborted(task_id):
                 return False
-            raise
-        if self._is_aborted(task_id):
-            return False
-        self._append_event(
-            task_id,
-            actor="codex",
-            event_type="execute",
-            payload={"fields": result["fields"], "text": result["text"]},
-            session_id=result.get("session_id"),
-        )
-        execution_verdict = result["fields"].get("verdict") if isinstance(result["fields"], dict) else None
-        execution_failed = execution_verdict in {"CHANGES_REQUESTED", "REJECT"}
-        report_text = result["text"]
-        has_changes = True
-        if self.reporter is not None:
-            task = self.store.get_task(task_id)
-            report_repo_path = report_repo_path or task.get("worktree_path") or task["repo_path"]
-            risks = result["fields"].get("risks") if isinstance(result["fields"], dict) else []
-            report_text = self.reporter.build(repo_path=report_repo_path, tests=result["text"], risks=risks or [])
-            if hasattr(self.reporter, "has_changes"):
-                has_changes = bool(self.reporter.has_changes(repo_path=report_repo_path))
-            self._append_event(task_id, actor="system", event_type="report", payload={"text": report_text})
-        self.messenger.post_agent_message("codex", report_text)
-        if execution_failed:
-            self.store.update_task(task_id, status="FAILED")
-            self.messenger.post_system_message(
-                f"Task {task_id} FAILED: execution did not complete successfully."
+
+            result = execution_runtime.codex_turn(self._build_execution_prompt(task_id), self._context(task_id), mode="execute")
+            if self._is_aborted(task_id):
+                return False
+            self._append_event(
+                task_id,
+                actor="codex",
+                event_type="execute",
+                payload={"fields": result["fields"], "text": result["text"]},
+                session_id=result.get("session_id"),
             )
-            return False
-        if not has_changes:
+            execution_verdict = result["fields"].get("verdict") if isinstance(result["fields"], dict) else None
+            execution_failed = execution_verdict in {"CHANGES_REQUESTED", "REJECT"}
+            report_text = result["text"]
+            has_changes = True
+            if self.reporter is not None:
+                task = self.store.get_task(task_id)
+                report_repo_path = report_repo_path or task.get("worktree_path") or task["repo_path"]
+                risks = result["fields"].get("risks") if isinstance(result["fields"], dict) else []
+                report_text = self.reporter.build(repo_path=report_repo_path, tests=result["text"], risks=risks or [])
+                if hasattr(self.reporter, "has_changes"):
+                    has_changes = bool(self.reporter.has_changes(repo_path=report_repo_path))
+                self._append_event(task_id, actor="system", event_type="report", payload={"text": report_text})
+            self.messenger.post_agent_message("codex", report_text)
+            if execution_failed:
+                self.store.update_task(task_id, status="FAILED")
+                self.messenger.post_system_message(
+                    f"Task {task_id} FAILED: execution did not complete successfully."
+                )
+                return False
+            if not has_changes:
+                self.store.update_task(task_id, status="FAILED")
+                self.messenger.post_system_message(f"Task {task_id} FAILED: no file changes were produced.")
+                return False
+            if self.store.get_task(task_id)["status"] != "EXECUTING":
+                return False
+            self.store.update_task(task_id, status="DONE")
+            self.messenger.post_system_message(f"Task {task_id} DONE")
+            return True
+        except Exception as exc:
+            if self._is_aborted(task_id):
+                return False
             self.store.update_task(task_id, status="FAILED")
-            self.messenger.post_system_message(f"Task {task_id} FAILED: no file changes were produced.")
+            self._append_event(task_id, actor="system", event_type="error", payload={"message": str(exc)})
+            self.messenger.post_system_message(f"Task {task_id} FAILED: {exc}")
             return False
-        if self.store.get_task(task_id)["status"] != "EXECUTING":
-            return False
-        self.store.update_task(task_id, status="DONE")
-        self.messenger.post_system_message(f"Task {task_id} DONE")
-        return True
 
     def approve_latest(self, *, user_id: int) -> bool:
         approval = self.store.latest_pending_approval(user_id=user_id)
@@ -237,8 +242,9 @@ class Orchestrator:
             if round_number >= self.max_rounds:
                 break
 
-            claude_result = self.runtime.claude_turn(codex_result["text"], self._context(task_id))
+            claude_result = self.runtime.claude_turn(self._build_revision_prompt(codex_result["text"]), self._context(task_id))
             self._record_agent_turn(task_id, "claude", "revise", claude_result)
+            self._record_skill_selection(task_id, claude_result)
             last_prompt = claude_result["text"]
 
         self._escalate_to_human(
@@ -307,6 +313,7 @@ class Orchestrator:
     def _build_planning_prompt(self, task_text: str) -> str:
         prompt = (
             "You are Claude Code acting as planner only. Do not edit files. "
+            f"{LANGUAGE_INSTRUCTION}"
             "Use repo-relative paths for all file references. Do not use absolute paths. "
             "Return structured fields with status PROPOSING, REVISED, or AGREED. "
             "For creation, build, or scaffold tasks, an empty or sparse repository is a normal starting point. "
@@ -328,8 +335,27 @@ class Orchestrator:
     def _build_final_confirmation_prompt(self, codex_text: str) -> str:
         return (
             "Codex approved the current plan. Confirm whether you agree with the exact approved plan. "
+            f"{LANGUAGE_INSTRUCTION}"
             "Return status AGREED only if no further changes are needed; otherwise return REVISED.\n\n"
             f"CODEX REVIEW:\n{codex_text}"
+        )
+
+    def _build_revision_prompt(self, codex_text: str) -> str:
+        prompt = (
+            "Revise the plan according to the Codex review. "
+            f"{LANGUAGE_INSTRUCTION}"
+            "Return structured fields with status REVISED or AGREED.\n\n"
+            f"CODEX REVIEW:\n{codex_text}"
+        )
+        if self.skill_catalog is None:
+            return prompt
+        skills = self.skill_catalog.list_for_prompt()
+        if not skills:
+            return prompt
+        return (
+            f"{prompt}\n\n"
+            'AVAILABLE SKILLS (pick the 0-3 most relevant by EXACT name; if none apply, return an empty list in the "skills" field):\n'
+            f"{skills}"
         )
 
     def _build_execution_prompt(self, task_id: str) -> str:
@@ -339,6 +365,7 @@ class Orchestrator:
         codex_review = _last_event_text(events, actor="codex", event_type="review")
         prompt = (
             "Execute the approved plan in workspace-write mode. "
+            f"{LANGUAGE_INSTRUCTION}"
             "Use the ORIGINAL USER TASK as the source of truth and complete the ORIGINAL USER TASK with concrete file changes. "
             "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
             "When the original task asks to create or build something, you must not return zero changes; "
@@ -367,7 +394,6 @@ class Orchestrator:
             payload={
                 "selected_skills": [skill["name"] for skill in skills],
                 "dropped_skills": dropped,
-                "skills": skills,
             },
         )
         if dropped:
@@ -388,16 +414,18 @@ class Orchestrator:
         return f"RELEVANT SKILLS - follow this guidance:\n\n{skill_text}\n\n{prompt}"
 
     def _selected_skill_docs(self, task_id: str) -> list[dict[str, str]]:
+        if self.skill_catalog is None:
+            return []
         for event in reversed(self.store.list_events(task_id)):
             if event["actor"] == "system" and event["type"] == "skill_selection":
-                skills = event["payload"].get("skills", [])
-                if not isinstance(skills, list):
+                names = event["payload"].get("selected_skills", [])
+                if not isinstance(names, list):
                     return []
-                return [
-                    {"name": item["name"], "body": item["body"]}
-                    for item in skills
-                    if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("body"), str)
-                ]
+                skill_names = [name for name in names if isinstance(name, str)]
+                if not skill_names:
+                    return []
+                skills, _ = self.skill_catalog.resolve(skill_names)
+                return skills
         return []
 
 

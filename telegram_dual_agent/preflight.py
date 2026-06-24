@@ -16,9 +16,6 @@ REQUIRED_CODEX_EXEC_FLAGS = ("--output-schema", "--json", "--sandbox")
 @dataclass(frozen=True)
 class PreflightResult:
     ok: bool
-    missing_commands: list[str]
-    missing_env: list[str]
-    missing_capabilities: list[str]
     messages: list[str]
 
 
@@ -51,9 +48,6 @@ class PreflightChecker:
             messages.append(f"Codex CLI is missing required exec flag: {flag}")
         return PreflightResult(
             ok=not missing_commands and not missing_env and not missing_capabilities,
-            missing_commands=missing_commands,
-            missing_env=missing_env,
-            missing_capabilities=missing_capabilities,
             messages=messages,
         )
 

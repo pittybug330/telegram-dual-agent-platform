@@ -1,12 +1,12 @@
 import plistlib
 import unittest
 
-from telegram_dual_agent.launch_agent import LaunchAgentConfig, build_launch_agent_plist
+from telegram_dual_agent.launch_agent import build_launch_agent_plist
 
 
 class LaunchAgentTests(unittest.TestCase):
     def test_build_launch_agent_plist_runs_launcher_for_target_repo(self):
-        config = LaunchAgentConfig(
+        plist = plistlib.loads(build_launch_agent_plist(
             label="com.example.telegram-agent",
             launcher_path="/Users/test/work/.bin/telegram-agent",
             target_repo_path="/Users/test/work/personal/test-repo",
@@ -14,9 +14,7 @@ class LaunchAgentTests(unittest.TestCase):
             env_dir="/Users/test/work/personal",
             stdout_path="/Users/test/work/personal/telegram-dual-agent-platform/logs/out.log",
             stderr_path="/Users/test/work/personal/telegram-dual-agent-platform/logs/err.log",
-        )
-
-        plist = plistlib.loads(build_launch_agent_plist(config))
+        ))
 
         self.assertEqual(plist["Label"], "com.example.telegram-agent")
         self.assertEqual(

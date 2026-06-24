@@ -3,9 +3,7 @@ name = "telegram-dual-agent-platform"
 version = "0.1.0"
 description = "Local Telegram orchestrator for Claude Code planning and Codex execution"
 requires-python = ">=3.11"
-dependencies = [
-  "python-telegram-bot>=22.0"
-]
+dependencies = []
 
 [tool.unittest]
 start-directory = "tests"

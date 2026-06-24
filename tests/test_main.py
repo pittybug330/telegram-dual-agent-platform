@@ -7,14 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from telegram_dual_agent import __main__ as main_module
-from telegram_dual_agent.instance_lock import InstanceLock, default_lock_path
+from telegram_dual_agent.instance_lock import InstanceLock
 
 
 class MainTests(unittest.TestCase):
     def test_existing_instance_lock_exits_before_preflight_or_polling(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "events.sqlite3"
-            lock = InstanceLock(default_lock_path(db_path))
+            lock = InstanceLock(db_path.parent / "agent.lock")
             self.assertTrue(lock.acquire())
             env = {
                 "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",

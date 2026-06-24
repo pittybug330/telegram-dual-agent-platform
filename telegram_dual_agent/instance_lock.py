@@ -32,7 +32,3 @@ class InstanceLock:
         fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
         self._file.close()
         self._file = None
-
-
-def default_lock_path(event_db_path: str | Path) -> Path:
-    return Path(event_db_path).parent / "agent.lock"

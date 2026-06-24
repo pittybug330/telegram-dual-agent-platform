@@ -3,15 +3,13 @@ from __future__ import annotations
 import threading
 
 
-class InlineTaskRunner:
-    def submit(self, fn) -> None:
-        fn()
+def run_inline(fn) -> None:
+    fn()
 
 
-class BackgroundTaskRunner:
-    def submit(self, fn) -> None:
-        thread = threading.Thread(target=fn, daemon=True)
-        thread.start()
+def run_in_background(fn) -> None:
+    thread = threading.Thread(target=fn, daemon=True)
+    thread.start()
 
 
 class BotApp:
@@ -20,43 +18,52 @@ class BotApp:
         self.store = store
         self.orchestrator = orchestrator
         self.messenger = messenger
-        self.task_runner = task_runner or InlineTaskRunner()
+        self.submit = _submitter(task_runner or run_inline)
 
     def handle_command(self, command) -> None:
         name = command.name
         user_id = getattr(command, "user_id", None)
 
         if name == "task":
-            self.task_runner.submit(lambda: self._start_task(command.arg, user_id=user_id))
+            self._submit(lambda: self._start_task(command.arg, user_id=user_id))
         elif name == "approve":
             task_id, nonce = self._approval_parts(command)
             if task_id and nonce:
-                self.task_runner.submit(lambda: self.orchestrator.approve(task_id, nonce=nonce, user_id=user_id))
+                self._submit(lambda: self.orchestrator.approve(task_id, nonce=nonce, user_id=user_id))
             elif not getattr(command, "arg", "").strip():
-                self.task_runner.submit(lambda: self.orchestrator.approve_latest(user_id=user_id))
+                self._submit(lambda: self.orchestrator.approve_latest(user_id=user_id))
             else:
                 self.messenger.post_system_message("Usage: /approve <task_id> <nonce> or use the inline button")
         elif name == "reject":
             task_id, nonce = self._approval_parts(command)
             if task_id and nonce:
-                self.orchestrator.reject(task_id, nonce=nonce, user_id=user_id)
+                self._run_safely(lambda: self.orchestrator.reject(task_id, nonce=nonce, user_id=user_id))
             else:
                 self.messenger.post_system_message("Usage: /reject <task_id> <nonce> or use the inline button")
         elif name == "inject":
             if not command.arg.strip():
                 self.messenger.post_system_message("Reply with /inject <text> to add guidance.")
             else:
-                self.task_runner.submit(lambda: self.orchestrator.inject(getattr(command, "task_id", None), command.arg, user_id=user_id))
+                self._submit(lambda: self.orchestrator.inject(getattr(command, "task_id", None), command.arg, user_id=user_id))
         elif name == "abort":
-            self.orchestrator.abort_latest(user_id=user_id)
+            self._run_safely(lambda: self.orchestrator.abort_latest(user_id=user_id))
         elif name == "cleanup":
-            self.orchestrator.cleanup(command.arg)
+            self._run_safely(lambda: self.orchestrator.cleanup(command.arg))
         elif name == "status":
-            self.messenger.post_system_message(self.orchestrator.status_latest())
+            self._run_safely(lambda: self.messenger.post_system_message(self.orchestrator.status_latest()))
         elif name == "summary":
-            self.messenger.post_system_message(self.orchestrator.summary_latest())
+            self._run_safely(lambda: self.messenger.post_system_message(self.orchestrator.summary_latest()))
         else:
             self.messenger.post_system_message(f"Unknown command: /{name}")
+
+    def _submit(self, fn) -> None:
+        self.submit(lambda: self._run_safely(fn))
+
+    def _run_safely(self, fn) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            self.messenger.post_system_message(f"Command failed: {exc}")
 
     def _start_task(self, task_text: str, *, user_id: int) -> None:
         try:
@@ -75,3 +82,9 @@ class BotApp:
         if len(parts) >= 2:
             return parts[0], parts[1]
         return None, None
+
+
+def _submitter(task_runner):
+    if hasattr(task_runner, "submit"):
+        return task_runner.submit
+    return task_runner

@@ -16,10 +16,9 @@ class PreflightTests(unittest.TestCase):
         result = checker.check()
 
         self.assertFalse(result.ok)
-        self.assertIn("codex", result.missing_commands)
-        self.assertIn("python3", result.missing_commands)
-        self.assertIn("TELEGRAM_CODEX_BOT_TOKEN", result.missing_env)
         self.assertIn("Install or expose command on PATH: codex", result.messages)
+        self.assertIn("Install or expose command on PATH: python3", result.messages)
+        self.assertIn("Set required environment variable: TELEGRAM_CODEX_BOT_TOKEN", result.messages)
 
     def test_passes_when_all_commands_and_env_exist(self):
         checker = PreflightChecker(
@@ -36,7 +35,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_command_path_environment_overrides_path_lookup(self):
         checker = PreflightChecker(
-            which=lambda name: None,
+            which=lambda name: "/bin/" + name if name in {"python3", "git"} else None,
             env={
                 "CLAUDE_BIN": "/custom/claude",
                 "CODEX_BIN": "/custom/codex",
@@ -49,8 +48,7 @@ class PreflightTests(unittest.TestCase):
 
         result = checker.check()
 
-        self.assertNotIn("claude", result.missing_commands)
-        self.assertNotIn("codex", result.missing_commands)
+        self.assertTrue(result.ok)
 
     def test_reports_missing_codex_exec_capabilities(self):
         checker = PreflightChecker(
@@ -66,9 +64,8 @@ class PreflightTests(unittest.TestCase):
         result = checker.check()
 
         self.assertFalse(result.ok)
-        self.assertIn("codex exec flag --output-schema", result.missing_capabilities)
-        self.assertIn("codex exec flag --json", result.missing_capabilities)
         self.assertIn("Codex CLI is missing required exec flag: --output-schema", result.messages)
+        self.assertIn("Codex CLI is missing required exec flag: --json", result.messages)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-from .app import BackgroundTaskRunner, BotApp
+from .app import BotApp, run_in_background
 from .audit import TranscriptWriter
 from .config import AppConfig
 from .headless_runtime import HeadlessAgentRuntime
-from .instance_lock import InstanceLock, default_lock_path
+from .instance_lock import InstanceLock
 from .orchestrator import Orchestrator
 from .persistence import EventStore
 from .preflight import PreflightChecker
@@ -24,7 +25,7 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    instance_lock = InstanceLock(default_lock_path(config.event_db_path))
+    instance_lock = InstanceLock(Path(config.event_db_path).parent / "agent.lock")
     if not instance_lock.acquire():
         print("Another instance is already polling; exiting.", file=sys.stderr)
         return 0
@@ -69,7 +70,7 @@ def main() -> int:
             max_rounds=config.max_rounds,
             worktree_manager=WorktreeManager(),
             process_registry=registry,
-            transcript_writer=TranscriptWriter("transcripts"),
+            transcript_writer=TranscriptWriter(Path(config.event_db_path).parent / "transcripts"),
             reporter=GitReporter(),
             skill_catalog=skill_catalog,
         )
@@ -78,7 +79,7 @@ def main() -> int:
             store=store,
             orchestrator=orchestrator,
             messenger=adapter,
-            task_runner=BackgroundTaskRunner(),
+            task_runner=run_in_background,
         )
         poller = TelegramPoller(
             adapter=adapter,

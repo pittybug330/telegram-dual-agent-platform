@@ -1,7 +1,13 @@
 import unittest
 
-from telegram_dual_agent.headless_runtime import CODEX_EXECUTOR_PROMPT, CODEX_REVIEWER_PROMPT, HeadlessAgentRuntime
+from telegram_dual_agent.headless_runtime import (
+    CLAUDE_PLANNER_PROMPT,
+    CODEX_EXECUTOR_PROMPT,
+    CODEX_REVIEWER_PROMPT,
+    HeadlessAgentRuntime,
+)
 from telegram_dual_agent.processes import ProcessRegistry
+from tests.helpers import assert_language_instruction
 
 
 class FakeRunner:
@@ -77,6 +83,11 @@ class HeadlessRuntimeTests(unittest.TestCase):
         self.assertIn("complete the ORIGINAL USER TASK", CODEX_EXECUTOR_PROMPT)
         self.assertIn("empty repository is a normal starting point", CODEX_EXECUTOR_PROMPT)
         self.assertIn("must not return zero changes", CODEX_EXECUTOR_PROMPT)
+
+    def test_headless_role_prompts_request_traditional_chinese_but_keep_markers_english(self):
+        for prompt in [CLAUDE_PLANNER_PROMPT, CODEX_REVIEWER_PROMPT, CODEX_EXECUTOR_PROMPT]:
+            with self.subTest(prompt=prompt[:40]):
+                assert_language_instruction(self, prompt)
 
     def test_runtime_uses_configured_binary_paths(self):
         runner = FakeRunner()

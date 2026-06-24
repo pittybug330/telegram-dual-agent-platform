@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import argparse
 import plistlib
 
@@ -9,35 +8,33 @@ DEFAULT_LABEL = "com.joshua.telegram-dual-agent"
 DEFAULT_PATH = "/usr/local/bin:/opt/homebrew/bin:/Users/joshua/work/.bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
-@dataclass(frozen=True)
-class LaunchAgentConfig:
-    label: str
-    launcher_path: str
-    target_repo_path: str
-    platform_path: str
-    env_dir: str
-    stdout_path: str
-    stderr_path: str
-    path: str = DEFAULT_PATH
-
-
-def build_launch_agent_plist(config: LaunchAgentConfig) -> bytes:
+def build_launch_agent_plist(
+    *,
+    label: str,
+    launcher_path: str,
+    target_repo_path: str,
+    platform_path: str,
+    env_dir: str,
+    stdout_path: str,
+    stderr_path: str,
+    path: str = DEFAULT_PATH,
+) -> bytes:
     payload = {
-        "Label": config.label,
+        "Label": label,
         "ProgramArguments": [
-            config.launcher_path,
-            config.target_repo_path,
+            launcher_path,
+            target_repo_path,
         ],
-        "WorkingDirectory": config.platform_path,
+        "WorkingDirectory": platform_path,
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 10,
-        "StandardOutPath": config.stdout_path,
-        "StandardErrorPath": config.stderr_path,
+        "StandardOutPath": stdout_path,
+        "StandardErrorPath": stderr_path,
         "EnvironmentVariables": {
-            "PATH": config.path,
-            "TELEGRAM_AGENT_HOME": config.platform_path,
-            "TELEGRAM_AGENT_ENV_DIR": config.env_dir,
+            "PATH": path,
+            "TELEGRAM_AGENT_HOME": platform_path,
+            "TELEGRAM_AGENT_ENV_DIR": env_dir,
             "PYTHONUNBUFFERED": "1",
         },
     }
@@ -55,7 +52,7 @@ def main() -> int:
     parser.add_argument("--stderr", required=True)
     args = parser.parse_args()
 
-    config = LaunchAgentConfig(
+    print(build_launch_agent_plist(
         label=args.label,
         launcher_path=args.launcher,
         target_repo_path=args.repo,
@@ -63,8 +60,7 @@ def main() -> int:
         env_dir=args.env_dir,
         stdout_path=args.stdout,
         stderr_path=args.stderr,
-    )
-    print(build_launch_agent_plist(config).decode(), end="")
+    ).decode(), end="")
     return 0
 
 

@@ -31,7 +31,10 @@ class ProcessRegistry:
             pids = list(self._pids_by_task.get(task_id, set()))
             self._pids_by_task.pop(task_id, None)
         for pid in pids:
-            self._killpg(pid, signal.SIGTERM)
+            try:
+                self._killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
 
     def running_task_ids(self) -> set[str]:
         with self._lock:
@@ -39,10 +42,18 @@ class ProcessRegistry:
 
 
 class ProcessRunner:
-    def __init__(self, *, registry: ProcessRegistry | None = None, task_id: str | None = None, timeout: int = 600):
+    def __init__(
+        self,
+        *,
+        registry: ProcessRegistry | None = None,
+        task_id: str | None = None,
+        timeout: int = 600,
+        max_output_chars: int = 2_000_000,
+    ):
         self.registry = registry
         self.task_id = task_id
         self.timeout = timeout
+        self.max_output_chars = max_output_chars
 
     def run(
         self,
@@ -65,11 +76,57 @@ class ProcessRunner:
         if self.registry and registry_task_id:
             self.registry.register(task_id=registry_task_id, pid=proc.pid)
         try:
-            stdout, stderr = proc.communicate(input=input_text, timeout=self.timeout)
+            try:
+                stdout, stderr = proc.communicate(input=input_text, timeout=self.timeout)
+            except subprocess.TimeoutExpired as exc:
+                self._terminate(proc, registry_task_id=registry_task_id, sig=signal.SIGTERM)
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._terminate(proc, registry_task_id=None, sig=signal.SIGKILL)
+                    proc.communicate()
+                raise TimeoutError(f"Command timed out after {self.timeout}s: {_safe_command(argv)}") from exc
         finally:
             if self.registry and registry_task_id:
                 self.registry.unregister(task_id=registry_task_id, pid=proc.pid)
 
+        if len(stdout) > self.max_output_chars:
+            raise RuntimeError(
+                f"Command stdout exceeded {self.max_output_chars} chars: {_safe_command(argv)}"
+            )
         if proc.returncode != 0:
-            raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(argv)}\n{stderr}")
+            raise RuntimeError(
+                f"Command failed ({proc.returncode}): {_safe_command(argv)}\n{_cap(stderr, self.max_output_chars)}"
+            )
         return stdout
+
+    def _terminate(self, proc, *, registry_task_id: str | None, sig: int) -> None:
+        if self.registry and registry_task_id:
+            self.registry.abort(registry_task_id)
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+
+
+def _safe_command(argv: list[str]) -> str:
+    safe = list(argv)
+    if len(safe) >= 3 and safe[0].endswith("codex") and safe[1] == "exec":
+        safe[2] = f"[PROMPT REDACTED chars={len(str(argv[2]))}]"
+    if "-p" in safe:
+        index = safe.index("-p")
+        if index + 1 < len(safe):
+            safe[index + 1] = f"[PROMPT REDACTED chars={len(str(argv[index + 1]))}]"
+    return " ".join(str(part) for part in safe)
+
+
+def _cap(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 40:
+        return text[:max_chars]
+    head = max_chars // 2
+    tail = max_chars - head
+    omitted = len(text) - max_chars
+    return f"{text[:head]}\n...[truncated {omitted} chars]...\n{text[-tail:]}"

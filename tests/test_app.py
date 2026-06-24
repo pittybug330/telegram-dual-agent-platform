@@ -58,6 +58,11 @@ class FakeTaskRunner:
         self.submitted.append(fn)
 
 
+class FailingOrchestrator(FakeOrchestrator):
+    def approve(self, task_id, *, nonce, user_id):
+        raise RuntimeError("approval exploded")
+
+
 class BotAppTests(unittest.TestCase):
     def test_dispatches_task_approval_inject_abort_cleanup_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +165,24 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(len(runner.submitted), 1)
             runner.submitted[0]()
             self.assertEqual(orchestrator.calls, [("approve_latest", 42)])
+
+    def test_background_command_exceptions_are_reported_to_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            messenger = FakeMessenger()
+            runner = FakeTaskRunner()
+            app = BotApp(
+                repo_path="/repo",
+                store=store,
+                orchestrator=FailingOrchestrator(),
+                messenger=messenger,
+                task_runner=runner,
+            )
+
+            app.handle_command(type("Command", (), {"name": "approve", "task_id": "task-1", "nonce": "nonce", "user_id": 42})())
+            runner.submitted[0]()
+
+            self.assertTrue(any("approval exploded" in message for message in messenger.messages))
 
 
 if __name__ == "__main__":

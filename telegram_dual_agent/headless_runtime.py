@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 
 from .agent_output import parse_claude_output, parse_codex_output
+from .prompting import LANGUAGE_INSTRUCTION
 from .processes import ProcessRunner
 
 
@@ -12,12 +13,14 @@ SCHEMA_DIR = Path(__file__).with_name("schemas")
 
 CLAUDE_PLANNER_PROMPT = (
     "You are Claude Code in planner mode. Do not modify files. "
+    f"{LANGUAGE_INSTRUCTION}"
     "Return JSON with status, text, and session_id when possible. "
     "End text with STATUS: PROPOSING, STATUS: REVISED, or STATUS: AGREED as fallback."
 )
 
 CODEX_REVIEWER_PROMPT = (
     "You are Codex in reviewer mode. Use read-only analysis. "
+    f"{LANGUAGE_INSTRUCTION}"
     "You judge whether the plan can satisfy the original task, not merely what already exists in the repo. "
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point and is not a reason to say there is nothing to review. "
     "If a plan for an explicit creation task concludes with zero changes, return CHANGES_REQUESTED and ask for concrete creation steps rather than APPROVE. "
@@ -28,6 +31,7 @@ CODEX_REVIEWER_PROMPT = (
 
 CODEX_EXECUTOR_PROMPT = (
     "Execute the approved plan and complete the ORIGINAL USER TASK with concrete file changes. "
+    f"{LANGUAGE_INSTRUCTION}"
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
     "When the original task asks to create or build something, you must not return zero changes. "
     "If rg is unavailable, use grep, find, or ls."

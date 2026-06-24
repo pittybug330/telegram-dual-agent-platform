@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -16,11 +19,26 @@ class TelegramCommand:
     callback_query_id: str | None = None
 
 
+class TelegramPollingConflict(RuntimeError):
+    pass
+
+
+class TelegramTransientError(RuntimeError):
+    pass
+
+
 class TelegramHttpTransport:
     def get_updates(self, *, token: str, offset: int, timeout: int) -> list[dict]:
         params = urllib.parse.urlencode({"offset": offset, "timeout": timeout})
         url = f"https://api.telegram.org/bot{token}/getUpdates?{params}"
-        raw = urllib.request.urlopen(url, timeout=timeout + 5).read()
+        try:
+            raw = urllib.request.urlopen(url, timeout=timeout + 5).read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                raise TelegramPollingConflict("Telegram 409 Conflict: another poller is using this bot token") from exc
+            raise TelegramTransientError(f"Telegram getUpdates HTTP error {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise TelegramTransientError(f"Telegram getUpdates network error: {exc.reason}") from exc
         payload = json.loads(raw.decode())
         if not payload.get("ok"):
             raise RuntimeError(f"Telegram getUpdates failed: {payload}")
@@ -32,7 +50,7 @@ class TelegramHttpTransport:
             payload["reply_markup"] = json.dumps(reply_markup)
         data = urllib.parse.urlencode(payload).encode()
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        urllib.request.urlopen(url, data=data, timeout=30).read()
+        _read_ok_response(url, data=data)
 
     def answer_callback_query(self, *, token: str, callback_query_id: str, text: str | None = None) -> None:
         payload = {"callback_query_id": callback_query_id}
@@ -40,7 +58,7 @@ class TelegramHttpTransport:
             payload["text"] = text
         data = urllib.parse.urlencode(payload).encode()
         url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
-        urllib.request.urlopen(url, data=data, timeout=30).read()
+        _read_ok_response(url, data=data)
 
 
 class TelegramAdapter:
@@ -140,6 +158,8 @@ class TelegramPoller:
         token: str | None = None,
         tokens: dict[str, str] | None = None,
         timeout: int = 30,
+        sleep=None,
+        backoff_seconds: int = 5,
     ):
         self.adapter = adapter
         self.app = app
@@ -150,6 +170,8 @@ class TelegramPoller:
             tokens = {"default": token}
         self.tokens = tokens
         self.timeout = timeout
+        self.sleep = sleep or time.sleep
+        self.backoff_seconds = backoff_seconds
 
     def poll_once(self) -> None:
         for label, token in self.tokens.items():
@@ -161,6 +183,10 @@ class TelegramPoller:
         try:
             updates = self.adapter.transport.get_updates(token=token, offset=offset, timeout=self.timeout)
         except TimeoutError:
+            return
+        except TelegramTransientError as exc:
+            print(str(exc), file=sys.stderr)
+            self.sleep(self.backoff_seconds)
             return
         max_seen = offset - 1
         for update in updates:
@@ -181,7 +207,11 @@ class TelegramPoller:
 
     def run_forever(self) -> None:
         while True:
-            self.poll_once()
+            try:
+                self.poll_once()
+            except TelegramPollingConflict as exc:
+                print(str(exc), file=sys.stderr)
+                return
 
     def _accepts_update(self, label: str, update: dict) -> bool:
         if label == "claude":
@@ -194,3 +224,11 @@ class TelegramPoller:
                 return False
             return message.get("chat", {}).get("type") == "private"
         return True
+
+
+def _read_ok_response(url: str, *, data: bytes) -> dict:
+    raw = urllib.request.urlopen(url, data=data, timeout=30).read()
+    payload = json.loads(raw.decode())
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram API call failed: {payload}")
+    return payload

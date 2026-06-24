@@ -79,6 +79,17 @@ class EventStoreTests(unittest.TestCase):
             self.assertEqual(store.get_task(awaiting)["status"], "AWAITING_APPROVAL")
             self.assertEqual(store.get_task(done)["status"], "DONE")
 
+    def test_file_database_uses_wal_journal_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+
+            with store._connect() as conn:
+                journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+
+            self.assertEqual(journal_mode.lower(), "wal")
+            self.assertGreaterEqual(busy_timeout, 5000)
+
 
 if __name__ == "__main__":
     unittest.main()
