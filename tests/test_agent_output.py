@@ -34,6 +34,17 @@ class AgentOutputTests(unittest.TestCase):
         self.assertEqual(parsed.fields["status"], "PROPOSING")
         self.assertEqual(parsed.fields["skills"], ["review"])
 
+    def test_claude_parses_plan_contract_fields(self):
+        output = (
+            '{"status":"PROPOSING","allowed_paths":["nicoletravel/**"],'
+            '"acceptance":"Next.js app exists","text":"Plan","session_id":"claude-1"}'
+        )
+
+        parsed = parse_claude_output(output)
+
+        self.assertEqual(parsed.fields["allowed_paths"], ["nicoletravel/**"])
+        self.assertEqual(parsed.fields["acceptance"], "Next.js app exists")
+
     def test_claude_defaults_missing_skills_to_empty_list(self):
         output = '{"status":"AGREED","text":"Done","session_id":"claude-1"}'
 

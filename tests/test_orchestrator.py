@@ -1,4 +1,5 @@
 import tempfile
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -21,6 +22,7 @@ class FakeRuntime:
         self.prompts = []
         self.claude_prompts = []
         self.executed = False
+        self.repo_path = None
 
     def claude_turn(self, prompt, ctx):
         self.claude_prompts.append(prompt)
@@ -33,6 +35,21 @@ class FakeRuntime:
             self.executed = True
             return self.execute_output
         return self.codex_outputs.pop(0)
+
+    def for_repo(self, repo_path):
+        self.repo_path = Path(repo_path)
+        return self
+
+
+class PlanReadingRuntime(FakeRuntime):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.plan_text = ""
+
+    def codex_turn(self, prompt, ctx, mode):
+        if mode == "execute":
+            self.plan_text = (self.repo_path / "PLAN.md").read_text()
+        return super().codex_turn(prompt, ctx, mode)
 
 
 class AbortDuringExecuteRuntime(FakeRuntime):
@@ -137,17 +154,27 @@ class AbortBeforeDoneMessenger(FakeMessenger):
 
 
 class FakeWorktreeManager:
-    def __init__(self):
+    def __init__(self, worktree_path=None, changed_paths=None):
         self.prepared = []
         self.cleaned = []
+        self.worktree_path = Path(worktree_path) if worktree_path is not None else None
+        self.changed_paths = list(changed_paths or [])
 
     def prepare(self, *, repo_path, task_id):
         self.prepared.append((repo_path, task_id))
+        worktree_path = self.worktree_path or Path("/isolated") / task_id
+        worktree_path.mkdir(parents=True, exist_ok=True)
+        if self.worktree_path is not None:
+            subprocess.run(["git", "init"], cwd=worktree_path, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for changed_path in self.changed_paths:
+            path = worktree_path / changed_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("changed\n")
         return type(
             "WorktreeResult",
             (),
             {
-                "worktree_path": Path("/isolated") / task_id,
+                "worktree_path": worktree_path,
                 "branch": f"codex/task-{task_id}",
                 "was_dirty": True,
             },
@@ -250,6 +277,15 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("empty or sparse repository is a normal starting point", prompt)
         self.assertIn("must list the concrete files and directories to add", prompt)
         self.assertIn("never conclude that no changes are needed because the repository is empty", prompt)
+
+    def test_planning_prompt_requires_contract_fields_for_creation_tasks(self):
+        orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
+
+        prompt = orchestrator._build_planning_prompt("Create a travel blog project")
+
+        self.assertIn("allowed_paths", prompt)
+        self.assertIn("acceptance", prompt)
+        self.assertIn("scaffold", prompt)
 
     def test_planning_prompt_requests_traditional_chinese_but_keeps_markers_english(self):
         orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
@@ -419,7 +455,8 @@ class OrchestratorTests(unittest.TestCase):
                 codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
             )
             messenger = FakeMessenger()
-            worktrees = FakeWorktreeManager()
+            worktree_path = Path(tmp) / "worktree"
+            worktrees = FakeWorktreeManager(worktree_path=worktree_path)
             orchestrator = Orchestrator(store, runtime, messenger, max_rounds=6, worktree_manager=worktrees)
             task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
 
@@ -427,9 +464,46 @@ class OrchestratorTests(unittest.TestCase):
 
             task = store.get_task(task_id)
             self.assertEqual(worktrees.prepared, [("/repo", task_id)])
-            self.assertEqual(task["worktree_path"], str(Path("/isolated") / task_id))
+            self.assertEqual(task["worktree_path"], str(worktree_path))
             self.assertEqual(task["branch"], f"codex/task-{task_id}")
             self.assertTrue(any("dirty" in message[1] for message in messenger.messages if message[0] == "system"))
+
+    def test_approval_writes_plan_contract_before_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = PlanReadingRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["nicoletravel/**"],
+                            "acceptance": "Travel blog project exists",
+                        },
+                        "text": "Create the nicoletravel app",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            worktree_path = Path(tmp) / "worktree"
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                max_rounds=6,
+                worktree_manager=FakeWorktreeManager(worktree_path=worktree_path),
+            )
+            task_id = orchestrator.start_task("/repo", "Create nicoletravel", user_id=42)
+
+            orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertIn("goal: Create nicoletravel", runtime.plan_text)
+            self.assertIn("allowed_paths:", runtime.plan_text)
+            self.assertIn("- nicoletravel/**", runtime.plan_text)
+            self.assertIn("acceptance: Travel blog project exists", runtime.plan_text)
+            contract_events = [event for event in store.list_events(task_id) if event["type"] == "plan_contract"]
+            self.assertEqual(contract_events[0]["payload"]["allowed_paths"], ["nicoletravel/**"])
 
     def test_approval_prepare_failure_marks_task_failed_and_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -470,7 +544,7 @@ class OrchestratorTests(unittest.TestCase):
     def test_cleanup_removes_recorded_worktree_and_branch(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
-            worktrees = FakeWorktreeManager()
+            worktrees = FakeWorktreeManager(worktree_path=Path(tmp) / "cleanup-worktree")
             task_id = store.create_task(repo_path="/repo")
             store.update_task(task_id, worktree_path="/worktree", branch="codex/task-1")
             orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger(), worktree_manager=worktrees)
@@ -545,18 +619,19 @@ class OrchestratorTests(unittest.TestCase):
             )
             messenger = FakeMessenger()
             reporter = FakeReporter()
+            worktree_path = Path(tmp) / "worktree"
             orchestrator = Orchestrator(
                 store,
                 runtime,
                 messenger,
-                worktree_manager=FakeWorktreeManager(),
+                worktree_manager=FakeWorktreeManager(worktree_path=worktree_path),
                 reporter=reporter,
             )
             task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
 
             orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
 
-            self.assertEqual(reporter.calls[0][0], str(Path("/isolated") / task_id))
+            self.assertEqual(reporter.calls[0][0], str(worktree_path))
             self.assertIn(("codex", "redacted execution report"), messenger.messages)
 
     def test_execution_prompt_includes_approved_plan_context(self):
@@ -787,7 +862,7 @@ class OrchestratorTests(unittest.TestCase):
                 store,
                 runtime,
                 messenger,
-                worktree_manager=FakeWorktreeManager(),
+                worktree_manager=FakeWorktreeManager(worktree_path=Path(tmp) / "worktree"),
                 reporter=NoChangesReporter(),
             )
             task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
@@ -798,6 +873,160 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(store.get_task(task_id)["status"], "FAILED")
             self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
             self.assertTrue(any("no file changes" in message[1].lower() for message in messenger.messages))
+
+    def test_plan_contract_alone_does_not_count_as_file_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED"}, "text": "Agreed", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(worktree_path=Path(tmp) / "worktree"),
+                reporter=FakeReporter(),
+            )
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(result)
+            self.assertEqual(store.get_task(task_id)["status"], "FAILED")
+            self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
+            self.assertTrue(any("no file changes" in message[1].lower() for message in messenger.messages))
+
+    def test_scope_gate_allows_changes_inside_allowed_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["nicoletravel/**"],
+                            "acceptance": "Travel blog exists",
+                        },
+                        "text": "Build nicoletravel",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["nicoletravel/index.html"],
+                ),
+            )
+            task_id = orchestrator.start_task("/repo", "Create nicoletravel", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(result)
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
+
+    def test_scope_gate_blocks_changes_outside_allowed_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["nicoletravel/**"],
+                            "acceptance": "Travel blog exists",
+                        },
+                        "text": "Build nicoletravel",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["README.md"],
+                ),
+            )
+            task_id = orchestrator.start_task("/repo", "Create nicoletravel", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(result)
+            self.assertEqual(store.get_task(task_id)["status"], "SCOPE_VIOLATION")
+            self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
+            self.assertTrue(any("README.md" in message[1] for message in messenger.messages if message[0] == "system"))
+
+    def test_scope_gate_allows_default_exception_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["src/**"],
+                            "acceptance": "App exists",
+                        },
+                        "text": "Build app",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["package-lock.json"],
+                ),
+            )
+            task_id = orchestrator.start_task("/repo", "Build app", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(result)
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
+
+    def test_scope_gate_skips_when_allowed_paths_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {"fields": {"status": "AGREED"}, "text": "Build app", "session_id": "c1"}
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["README.md"],
+                ),
+            )
+            task_id = orchestrator.start_task("/repo", "Build app", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(result)
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
 
     def test_execute_changes_requested_does_not_mark_task_done(self):
         with tempfile.TemporaryDirectory() as tmp:

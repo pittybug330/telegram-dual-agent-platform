@@ -23,10 +23,12 @@ def parse_claude_output(output: str) -> AgentOutput:
         field_name="status",
         allowed=CLAUDE_STATUSES,
         sentinel_pattern=r"^STATUS:\s*([A-Z_]+)\s*$",
-        extra_top_level_fields={"skills"},
+        extra_top_level_fields={"skills", "allowed_paths", "acceptance"},
     )
     fields = dict(parsed.fields)
     fields["skills"] = _normalize_skills(fields.get("skills"))
+    fields["allowed_paths"] = _normalize_string_list(fields.get("allowed_paths"))
+    fields["acceptance"] = fields.get("acceptance") if isinstance(fields.get("acceptance"), str) else ""
     return AgentOutput(fields=fields, text=parsed.text, session_id=parsed.session_id)
 
 
@@ -84,6 +86,10 @@ def _parse_agent_output(
 
 
 def _normalize_skills(value: Any) -> list[str]:
+    return _normalize_string_list(value)
+
+
+def _normalize_string_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str)]

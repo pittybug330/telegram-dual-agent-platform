@@ -14,6 +14,15 @@
         "type": "string"
       }
     },
+    "allowed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "acceptance": {
+      "type": "string"
+    },
     "session_id": {
       "type": ["string", "null"]
     }

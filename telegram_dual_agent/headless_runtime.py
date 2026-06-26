@@ -14,7 +14,8 @@ SCHEMA_DIR = Path(__file__).with_name("schemas")
 CLAUDE_PLANNER_PROMPT = (
     "You are Claude Code in planner mode. Do not modify files. "
     f"{LANGUAGE_INSTRUCTION}"
-    "Return JSON with status, text, and session_id when possible. "
+    "Return JSON with status, text, session_id, allowed_paths, and acceptance when possible. "
+    "For tasks that create, build, or scaffold files, allowed_paths must be repo-relative globs and acceptance must state the completion contract. "
     "End text with STATUS: PROPOSING, STATUS: REVISED, or STATUS: AGREED as fallback."
 )
 
@@ -34,6 +35,7 @@ CODEX_EXECUTOR_PROMPT = (
     f"{LANGUAGE_INSTRUCTION}"
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
     "When the original task asks to create or build something, you must not return zero changes. "
+    "Treat PLAN.md as the authoritative execution contract; implement only what it lists, and stop with CHANGES_REQUESTED if instructions conflict with it. "
     "If rg is unavailable, use grep, find, or ls."
 )
 

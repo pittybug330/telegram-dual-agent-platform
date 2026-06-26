@@ -20,6 +20,8 @@ class SchemaTests(unittest.TestCase):
                 expected_required = set(schema["properties"])
                 if name == "claude_turn.schema.json":
                     expected_required.remove("skills")
+                    expected_required.remove("allowed_paths")
+                    expected_required.remove("acceptance")
                 self.assertEqual(set(schema["required"]), expected_required)
                 self.assertEqual(schema["properties"]["session_id"]["type"], ["string", "null"])
 
@@ -28,6 +30,14 @@ class SchemaTests(unittest.TestCase):
 
         self.assertEqual(schema["properties"]["skills"], {"type": "array", "items": {"type": "string"}})
         self.assertNotIn("skills", schema["required"])
+
+    def test_claude_schema_allows_optional_plan_contract_fields(self):
+        schema = json.loads((SCHEMA_DIR / "claude_turn.schema.json").read_text())
+
+        self.assertEqual(schema["properties"]["allowed_paths"], {"type": "array", "items": {"type": "string"}})
+        self.assertEqual(schema["properties"]["acceptance"], {"type": "string"})
+        self.assertNotIn("allowed_paths", schema["required"])
+        self.assertNotIn("acceptance", schema["required"])
 
 
 if __name__ == "__main__":

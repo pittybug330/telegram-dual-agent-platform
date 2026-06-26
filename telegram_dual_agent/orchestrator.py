@@ -1,9 +1,36 @@
 from __future__ import annotations
 
+import fnmatch
+from pathlib import Path
+import subprocess
 import threading
 from typing import Any
 
 from .prompting import LANGUAGE_INSTRUCTION
+
+
+SCOPE_EXCEPTION_GLOBS = (
+    "PLAN.md",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "Gemfile.lock",
+    "Cargo.lock",
+    "tests/**",
+    "test/**",
+    "**/tests/**",
+    "**/test/**",
+    "migrations/**",
+    "**/migrations/**",
+    "snapshots/**",
+    "**/snapshots/**",
+    "**/__snapshots__/**",
+    "generated/**",
+    "**/generated/**",
+)
 
 
 class Orchestrator:
@@ -85,6 +112,7 @@ class Orchestrator:
                     self.messenger.post_system_message(
                         "Target repo is dirty; executing from an isolated worktree based on HEAD."
                     )
+                self._write_plan_contract(task_id, worktree.worktree_path)
                 if hasattr(self.runtime, "for_repo"):
                     execution_runtime = self.runtime.for_repo(worktree.worktree_path)
             if self._is_aborted(task_id):
@@ -104,6 +132,7 @@ class Orchestrator:
             execution_failed = execution_verdict in {"CHANGES_REQUESTED", "REJECT"}
             report_text = result["text"]
             has_changes = True
+            changed_paths: list[str] = []
             if self.reporter is not None:
                 task = self.store.get_task(task_id)
                 report_repo_path = report_repo_path or task.get("worktree_path") or task["repo_path"]
@@ -112,11 +141,32 @@ class Orchestrator:
                 if hasattr(self.reporter, "has_changes"):
                     has_changes = bool(self.reporter.has_changes(repo_path=report_repo_path))
                 self._append_event(task_id, actor="system", event_type="report", payload={"text": report_text})
+            if report_repo_path is not None:
+                changed_paths = _git_changed_paths(Path(report_repo_path))
+                if self.reporter is not None:
+                    has_changes = any(not _is_contract_path(path) for path in changed_paths)
             self.messenger.post_agent_message("codex", report_text)
             if execution_failed:
                 self.store.update_task(task_id, status="FAILED")
                 self.messenger.post_system_message(
                     f"Task {task_id} FAILED: execution did not complete successfully."
+                )
+                return False
+            violations = self._scope_violations(task_id, changed_paths)
+            if violations:
+                self.store.update_task(task_id, status="SCOPE_VIOLATION")
+                self._append_event(
+                    task_id,
+                    actor="system",
+                    event_type="scope_violation",
+                    payload={
+                        "violations": violations,
+                        "allowed_paths": self._plan_contract(task_id)["allowed_paths"],
+                    },
+                )
+                self.messenger.post_system_message(
+                    f"Task {task_id} SCOPE_VIOLATION: changed paths outside allowed_paths: "
+                    + ", ".join(violations)
                 )
                 return False
             if not has_changes:
@@ -316,9 +366,11 @@ class Orchestrator:
             f"{LANGUAGE_INSTRUCTION}"
             "Use repo-relative paths for all file references. Do not use absolute paths. "
             "Return structured fields with status PROPOSING, REVISED, or AGREED. "
+            "Also return allowed_paths as repo-relative glob patterns and acceptance as a concise verification contract. "
             "For creation, build, or scaffold tasks, an empty or sparse repository is a normal starting point. "
             "The plan must list the concrete files and directories to add; "
-            "never conclude that no changes are needed because the repository is empty.\n\n"
+            "never conclude that no changes are needed because the repository is empty. "
+            "For creation, build, or scaffold tasks, allowed_paths and acceptance are required.\n\n"
             f"TASK:\n{task_text}"
         )
         if self.skill_catalog is None:
@@ -336,7 +388,8 @@ class Orchestrator:
         return (
             "Codex approved the current plan. Confirm whether you agree with the exact approved plan. "
             f"{LANGUAGE_INSTRUCTION}"
-            "Return status AGREED only if no further changes are needed; otherwise return REVISED.\n\n"
+            "Return status AGREED only if no further changes are needed; otherwise return REVISED. "
+            "Keep or refine allowed_paths and acceptance when they are part of the approved plan.\n\n"
             f"CODEX REVIEW:\n{codex_text}"
         )
 
@@ -344,7 +397,7 @@ class Orchestrator:
         prompt = (
             "Revise the plan according to the Codex review. "
             f"{LANGUAGE_INSTRUCTION}"
-            "Return structured fields with status REVISED or AGREED.\n\n"
+            "Return structured fields with status REVISED or AGREED, plus allowed_paths and acceptance when the task needs file changes.\n\n"
             f"CODEX REVIEW:\n{codex_text}"
         )
         if self.skill_catalog is None:
@@ -370,6 +423,8 @@ class Orchestrator:
             "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
             "When the original task asks to create or build something, you must not return zero changes; "
             "even if the approved plan is vague, create the files needed to satisfy the original task. "
+            "PLAN.md in this repository is the authoritative execution contract; implement only what it lists. "
+            "If any instruction conflicts with PLAN.md, stop and return CHANGES_REQUESTED explaining the conflict. "
             "Make the requested file changes directly in this repository. "
             "If you cannot make the changes, return CHANGES_REQUESTED and explain why. "
             "Report changed files, tests, and remaining risks.\n\n"
@@ -379,6 +434,54 @@ class Orchestrator:
             f"CODEX REVIEW / APPROVAL:\n{codex_review or '(missing)'}"
         )
         return self._with_skill_block(task_id, prompt)
+
+    def _write_plan_contract(self, task_id: str, worktree_path: str | Path) -> None:
+        contract = self._plan_contract(task_id)
+        plan_path = Path(worktree_path) / "PLAN.md"
+        plan_path.write_text(_render_plan_contract(contract), encoding="utf-8")
+        self._append_event(
+            task_id,
+            actor="system",
+            event_type="plan_contract",
+            payload={
+                "path": "PLAN.md",
+                "allowed_paths": contract["allowed_paths"],
+                "acceptance": contract["acceptance"],
+            },
+        )
+
+    def _plan_contract(self, task_id: str) -> dict[str, Any]:
+        events = self.store.list_events(task_id)
+        allowed_paths: list[str] = []
+        acceptance = ""
+        for event in reversed(events):
+            if event["actor"] != "claude":
+                continue
+            fields = event["payload"].get("fields", {})
+            if not isinstance(fields, dict):
+                continue
+            if not allowed_paths:
+                allowed_paths = _normalize_string_list(fields.get("allowed_paths"))
+            if not acceptance and isinstance(fields.get("acceptance"), str):
+                acceptance = fields["acceptance"]
+            if allowed_paths and acceptance:
+                break
+        return {
+            "goal": _last_event_text(events, actor="human", event_type="plan"),
+            "approved_plan": _last_event_text(events, actor="claude"),
+            "allowed_paths": allowed_paths,
+            "acceptance": acceptance,
+        }
+
+    def _scope_violations(self, task_id: str, changed_paths: list[str]) -> list[str]:
+        allowed_paths = self._plan_contract(task_id)["allowed_paths"]
+        if not allowed_paths:
+            return []
+        return [
+            path
+            for path in changed_paths
+            if not _matches_any(path, allowed_paths) and not _matches_any(path, SCOPE_EXCEPTION_GLOBS)
+        ]
 
     def _record_skill_selection(self, task_id: str, claude_result: dict[str, Any]) -> None:
         if self.skill_catalog is None:
@@ -439,3 +542,59 @@ def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: st
         if isinstance(text, str):
             return text
     return ""
+
+
+def _render_plan_contract(contract: dict[str, Any]) -> str:
+    allowed_paths = contract["allowed_paths"] or []
+    allowed_lines = "\n".join(f"- {path}" for path in allowed_paths) if allowed_paths else "- (not specified)"
+    acceptance = contract["acceptance"] or "(not specified)"
+    return "\n".join(
+        [
+            "# Execution Contract",
+            "",
+            f"goal: {contract['goal'] or '(missing)'}",
+            "",
+            "approved_plan:",
+            contract["approved_plan"] or "(missing)",
+            "",
+            "allowed_paths:",
+            allowed_lines,
+            "",
+            f"acceptance: {acceptance}",
+            "",
+        ]
+    )
+
+
+def _git_changed_paths(repo_path: Path) -> list[str]:
+    completed = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_path,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    paths: list[str] = []
+    for line in completed.stdout.splitlines():
+        if not line:
+            continue
+        path = line[3:] if len(line) > 3 else line
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        paths.append(path)
+    return paths
+
+
+def _is_contract_path(path: str) -> bool:
+    return path == "PLAN.md"
+
+
+def _matches_any(path: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+
+
+def _normalize_string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
