@@ -23,13 +23,22 @@ export TELEGRAM_OWNER_USER_ID="123456"
 export TELEGRAM_CHAT_ID="123456"
 export TARGET_REPO_PATH="/absolute/path/to/repo"
 export EVENT_DB_PATH="$HOME/.telegram-dual-agent/events.sqlite3"
+export TELEGRAM_AGENT_STATE_DIR="$HOME/.telegram-dual-agent"
 export MAX_ROUNDS="6"
+export AGENT_TURN_TIMEOUT="600"
 # Optional when binaries are not on PATH:
 export CLAUDE_BIN="/custom/path/to/claude"
 export CODEX_BIN="/custom/path/to/codex"
+# Optional skill selection/injection:
+export SKILLS_ENABLED="true"
+export SKILLS_INDEX_PATH="/absolute/path/to/skills-index.md"
+export CLAUDE_SKILLS_DIR="$HOME/.claude/skills"
+export CODEX_SKILLS_DIR="$HOME/.codex/skills"
+export MAX_SKILLS="3"
+export MAX_SKILL_BYTES="6144"
 ```
 
-Both bot tokens are polled because Telegram callback queries are delivered to the bot that sent the inline keyboard. To avoid duplicate group messages, the poller only accepts text commands from ClaudeBot and callback queries from CodexBot.
+Both bot tokens are polled because Telegram callback queries are delivered to the bot that sent the inline keyboard. To avoid duplicate group messages, the poller only accepts text commands from ClaudeBot and callback queries from CodexBot. CodexBot also accepts private-chat text commands from the owner for quick `/approve` or `/reject` actions.
 
 For group chats, disable Telegram bot privacy mode for ClaudeBot or address commands directly, for example `/task@YourClaudeBot build the feature`. CodexBot only needs to receive callback queries from its own inline buttons.
 
@@ -52,7 +61,7 @@ Only run one agent instance for a given bot token pair. The app takes an `agent.
 
 ## macOS LaunchAgent
 
-Install the agent as a user LaunchAgent so it starts when you log in and restarts if it exits:
+Install the agent as a user LaunchAgent so it starts when you log in and restarts after crashes:
 
 ```sh
 cd ~/work/personal/telegram-dual-agent-platform
@@ -65,6 +74,8 @@ The default LaunchAgent label is `com.joshua.telegram-dual-agent`. It runs the s
 ~/work/personal/telegram-dual-agent-platform/logs/telegram-agent.out.log
 ~/work/personal/telegram-dual-agent-platform/logs/telegram-agent.err.log
 ```
+
+The LaunchAgent uses `KeepAlive = { SuccessfulExit = false }`: crashes restart automatically, but clean exits such as a single-instance lock or Telegram 409 conflict do not loop forever. Re-running `scripts/install-launch-agent` rewrites the plist with the current behavior.
 
 Useful checks:
 
@@ -85,8 +96,9 @@ scripts/uninstall-launch-agent
 - `/task <text>` creates a task.
 - `/status` reports the latest task status.
 - `/summary` reports the latest discussion summary.
-- `/approve` is available through inline approval callbacks.
-- `/reject` is available through inline rejection callbacks.
+- `/approve` approves the latest pending approval for your user.
+- `/approve <task_id> <nonce>` approves a specific task; inline approval callbacks send the same decision.
+- `/reject <task_id> <nonce>` rejects a specific task; inline rejection callbacks send the same decision.
 - `/inject <text>` records human guidance.
 - Tapping `Inject` prompts you to reply with `/inject <text>`.
 - `/abort` kills registered child process groups for the latest task.

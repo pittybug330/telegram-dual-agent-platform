@@ -21,13 +21,15 @@ class WorktreeManager:
     def prepare(self, *, repo_path: str | Path, task_id: str) -> WorktreeResult:
         repo = Path(repo_path)
         dirty = self._is_dirty(repo)
+        self._ensure_head(repo)
         branch = f"codex/task-{task_id}"
         worktree_parent = repo.parent / self.parent_name
         worktree_parent.mkdir(exist_ok=True)
         worktree_path = worktree_parent / f"task-{task_id}"
         if worktree_path.exists():
             shutil.rmtree(worktree_path)
-        self._git(repo, "worktree", "add", str(worktree_path), "-b", branch, "HEAD")
+        self._git(repo, "worktree", "prune")
+        self._git(repo, "worktree", "add", str(worktree_path), "-B", branch, "HEAD")
         return WorktreeResult(repo_path=repo, worktree_path=worktree_path, branch=branch, was_dirty=dirty)
 
     def cleanup(self, *, repo_path: str | Path, worktree_path: str | Path, branch: str) -> None:
@@ -40,6 +42,22 @@ class WorktreeManager:
     def _is_dirty(self, repo: Path) -> bool:
         result = self._git(repo, "status", "--porcelain", capture=True)
         return bool(result.strip())
+
+    def _ensure_head(self, repo: Path) -> None:
+        try:
+            self._git(repo, "rev-parse", "--verify", "HEAD")
+        except subprocess.CalledProcessError:
+            self._git(
+                repo,
+                "-c",
+                "user.name=telegram-dual-agent",
+                "-c",
+                "user.email=telegram-dual-agent@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            )
 
     def _git(self, cwd: Path, *args: str, capture: bool = False) -> str:
         completed = subprocess.run(

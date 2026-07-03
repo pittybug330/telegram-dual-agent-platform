@@ -31,11 +31,11 @@ CODEX_REVIEWER_PROMPT = (
 )
 
 CODEX_EXECUTOR_PROMPT = (
-    "Execute the approved plan and complete the ORIGINAL USER TASK with concrete file changes. "
+    "Execute PLAN.md as the sole authoritative execution contract. Treat the ORIGINAL USER TASK only as background context. "
     f"{LANGUAGE_INSTRUCTION}"
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
     "When the original task asks to create or build something, you must not return zero changes. "
-    "Treat PLAN.md as the authoritative execution contract; implement only what it lists, and stop with CHANGES_REQUESTED if instructions conflict with it. "
+    "Implement only what PLAN.md lists, and stop with CHANGES_REQUESTED if instructions conflict with it. "
     "If rg is unavailable, use grep, find, or ls."
 )
 

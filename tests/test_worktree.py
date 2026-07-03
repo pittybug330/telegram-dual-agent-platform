@@ -46,6 +46,35 @@ class WorktreeTests(unittest.TestCase):
             self.assertEqual(branches.strip(), "")
             self.assertFalse(result.worktree_path.exists())
 
+    def test_prepare_succeeds_for_fresh_git_init_without_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+
+            result = WorktreeManager().prepare(repo_path=repo, task_id="fresh")
+
+            self.assertTrue(result.worktree_path.exists())
+            self.assertTrue((result.worktree_path / ".git").exists() or (result.worktree_path / ".git").is_file())
+
+    def test_prepare_same_task_id_twice_reuses_branch_with_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "app.py").write_text("print('base')\n")
+            self._git(repo, "add", "app.py")
+            self._git(repo, "commit", "-m", "initial")
+            manager = WorktreeManager()
+
+            first = manager.prepare(repo_path=repo, task_id="again")
+            second = manager.prepare(repo_path=repo, task_id="again")
+
+            self.assertEqual(first.worktree_path, second.worktree_path)
+            self.assertTrue(second.worktree_path.exists())
+
     def _git(self, cwd, *args):
         completed = subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return completed.stdout

@@ -28,6 +28,24 @@ class TelegramAdapterTests(unittest.TestCase):
         self.assertEqual(transport.sent[0][0], "claude-token")
         self.assertEqual(transport.sent[1][0], "codex-token")
 
+    def test_outbound_messages_and_approval_requests_redact_secrets(self):
+        transport = FakeTelegramTransport()
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+
+        adapter.post_system_message("token=123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd")
+        adapter.post_approval_request("task-1", "nonce", "Authorization: Bearer secret-token")
+
+        sent_text = "\n".join(message[2] for message in transport.sent)
+        self.assertIn("[REDACTED]", sent_text)
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", sent_text)
+        self.assertNotIn("secret-token", sent_text)
+
     def test_non_whitelisted_updates_are_ignored(self):
         adapter = TelegramAdapter(
             claude_token="claude-token",
@@ -40,6 +58,25 @@ class TelegramAdapterTests(unittest.TestCase):
         command = adapter.parse_update({"message": {"from": {"id": 7}, "text": "/task nope"}})
 
         self.assertIsNone(command)
+
+    def test_owner_message_from_unconfigured_group_is_ignored_but_private_chat_is_allowed(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=-100,
+            transport=FakeTelegramTransport(),
+        )
+
+        wrong_group = adapter.parse_update(
+            {"message": {"from": {"id": 42}, "chat": {"id": -200, "type": "supergroup"}, "text": "/task nope"}}
+        )
+        private = adapter.parse_update(
+            {"message": {"from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "/status"}}
+        )
+
+        self.assertIsNone(wrong_group)
+        self.assertEqual(private.name, "status")
 
     def test_parses_task_inject_and_callback_commands_for_owner(self):
         adapter = TelegramAdapter(

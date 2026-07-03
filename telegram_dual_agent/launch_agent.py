@@ -27,7 +27,7 @@ def build_launch_agent_plist(
         ],
         "WorkingDirectory": platform_path,
         "RunAtLoad": True,
-        "KeepAlive": True,
+        "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 10,
         "StandardOutPath": stdout_path,
         "StandardErrorPath": stderr_path,

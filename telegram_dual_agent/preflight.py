@@ -9,7 +9,6 @@ from typing import Callable, Mapping
 
 REQUIRED_COMMANDS = ("claude", "codex", "python3", "git")
 COMMAND_ENV_OVERRIDES = {"claude": "CLAUDE_BIN", "codex": "CODEX_BIN"}
-REQUIRED_ENV = ("TELEGRAM_CLAUDE_BOT_TOKEN", "TELEGRAM_CODEX_BOT_TOKEN", "TELEGRAM_OWNER_USER_ID")
 REQUIRED_CODEX_EXEC_FLAGS = ("--output-schema", "--json", "--sandbox")
 
 
@@ -37,17 +36,14 @@ class PreflightChecker:
             for name in REQUIRED_COMMANDS
             if self.which(name) is None and not self.env.get(COMMAND_ENV_OVERRIDES.get(name, ""))
         ]
-        missing_env = [name for name in REQUIRED_ENV if not self.env.get(name)]
         missing_capabilities = []
         if "codex" not in missing_commands:
             missing_capabilities = self._missing_codex_exec_capabilities()
         messages = [f"Install or expose command on PATH: {name}" for name in missing_commands]
-        messages.extend(f"Set required environment variable: {name}" for name in missing_env)
         for capability in missing_capabilities:
-            flag = capability.rsplit(" ", 1)[-1]
-            messages.append(f"Codex CLI is missing required exec flag: {flag}")
+            messages.append(f"Codex CLI is missing required capability: {capability}")
         return PreflightResult(
-            ok=not missing_commands and not missing_env and not missing_capabilities,
+            ok=not missing_commands and not missing_capabilities,
             messages=messages,
         )
 
@@ -61,5 +57,5 @@ class PreflightChecker:
 
 
 def _command_output(argv: list[str]) -> str:
-    completed = subprocess.run(argv, check=False, capture_output=True, text=True)
+    completed = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=30)
     return f"{completed.stdout}\n{completed.stderr}"

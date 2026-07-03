@@ -36,3 +36,26 @@ class TranscriptTests(unittest.TestCase):
             self.assertIn("Plan body", text)
             self.assertIn("codex review", text)
             self.assertIn("codex-1", text)
+
+    def test_transcript_redacts_secrets_in_fields_and_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = TranscriptWriter(Path(tmp))
+
+            writer.append_event(
+                "task-1",
+                {
+                    "ts": "2026-01-01T00:00:00Z",
+                    "actor": "system",
+                    "type": "error",
+                    "payload": {
+                        "text": "token=123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd",
+                        "fields": {"error": "Authorization: Bearer secret-token"},
+                    },
+                    "session_id": None,
+                },
+            )
+
+            text = (Path(tmp) / "discussion-task-1.md").read_text()
+            self.assertIn("[REDACTED]", text)
+            self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", text)
+            self.assertNotIn("secret-token", text)

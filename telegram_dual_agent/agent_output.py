@@ -26,7 +26,7 @@ def parse_claude_output(output: str) -> AgentOutput:
         extra_top_level_fields={"skills", "allowed_paths", "acceptance"},
     )
     fields = dict(parsed.fields)
-    fields["skills"] = _normalize_skills(fields.get("skills"))
+    fields["skills"] = _normalize_string_list(fields.get("skills"))
     fields["allowed_paths"] = _normalize_string_list(fields.get("allowed_paths"))
     fields["acceptance"] = fields.get("acceptance") if isinstance(fields.get("acceptance"), str) else ""
     return AgentOutput(fields=fields, text=parsed.text, session_id=parsed.session_id)
@@ -83,10 +83,6 @@ def _parse_agent_output(
     value = match.group(1)
     _validate_value(field_name, value, allowed)
     return AgentOutput(fields={field_name: value}, text=output)
-
-
-def _normalize_skills(value: Any) -> list[str]:
-    return _normalize_string_list(value)
 
 
 def _normalize_string_list(value: Any) -> list[str]:

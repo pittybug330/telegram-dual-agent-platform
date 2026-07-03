@@ -45,7 +45,12 @@ class EventStore:
         return dict(row) if row else None
 
     def active_task(self) -> dict[str, Any] | None:
-        placeholders = ", ".join("?" for _ in ACTIVE_TASK_STATUSES)
+        return self.latest_task_with_status(ACTIVE_TASK_STATUSES)
+
+    def latest_task_with_status(self, statuses: set[str]) -> dict[str, Any] | None:
+        if not statuses:
+            return None
+        placeholders = ", ".join("?" for _ in statuses)
         with self._connect() as conn:
             row = conn.execute(
                 f"""
@@ -54,7 +59,7 @@ class EventStore:
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
-                tuple(ACTIVE_TASK_STATUSES),
+                tuple(statuses),
             ).fetchone()
         return dict(row) if row else None
 
@@ -91,6 +96,21 @@ class EventStore:
         with self._connect() as conn:
             conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id = ?", values)
 
+    def compare_and_set_task_status(self, task_id: str, *, from_statuses: set[str], to_status: str) -> bool:
+        if not from_statuses:
+            return False
+        placeholders = ", ".join("?" for _ in from_statuses)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE tasks
+                SET status = ?, updated_at = ?
+                WHERE task_id = ? AND status IN ({placeholders})
+                """,
+                (to_status, _now(), task_id, *tuple(from_statuses)),
+            )
+            return cursor.rowcount == 1
+
     def append_event(
         self,
         task_id: str,
@@ -99,17 +119,26 @@ class EventStore:
         event_type: str,
         payload: dict[str, Any],
         session_id: str | None = None,
-    ) -> int:
+    ) -> dict[str, Any]:
+        ts = _now()
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO events(task_id, ts, actor, type, payload_json, session_id)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, _now(), actor, event_type, json.dumps(payload, sort_keys=True), session_id),
+                (task_id, ts, actor, event_type, json.dumps(payload, sort_keys=True), session_id),
             )
             event_id = int(cursor.lastrowid)
-        return event_id
+        return {
+            "id": event_id,
+            "task_id": task_id,
+            "ts": ts,
+            "actor": actor,
+            "type": event_type,
+            "payload": payload,
+            "session_id": session_id,
+        }
 
     def list_events(self, task_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -176,14 +205,36 @@ class EventStore:
             ).fetchone()
         return row is not None
 
-    def record_approval(self, *, task_id: str, nonce: str, user_id: int, decision: str) -> None:
-        if not self.verify_approval(task_id, nonce, user_id):
-            raise PermissionError("Approval nonce, user, or task did not match")
+    def record_approval(self, *, task_id: str, nonce: str, user_id: int, decision: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE approvals
+                SET decision = ?, ts = ?
+                WHERE task_id = ? AND nonce = ? AND user_id = ? AND decision IS NULL
+                """,
+                (decision, _now(), task_id, nonce, user_id),
+            )
+            return cursor.rowcount == 1
+
+    def register_process_group(self, *, task_id: str, pgid: int) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE approvals SET decision = ?, ts = ? WHERE task_id = ?",
-                (decision, _now(), task_id),
+                "INSERT OR REPLACE INTO process_groups(task_id, pgid, ts) VALUES (?, ?, ?)",
+                (task_id, pgid, _now()),
             )
+
+    def unregister_process_group(self, *, task_id: str, pgid: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM process_groups WHERE task_id = ? AND pgid = ?", (task_id, pgid))
+
+    def list_process_groups(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM process_groups ORDER BY ts").fetchall()
+        return [dict(row) for row in rows]
+
+    def clear_process_group(self, *, task_id: str, pgid: int) -> None:
+        self.unregister_process_group(task_id=task_id, pgid=pgid)
 
     @contextmanager
     def _connect(self):
@@ -237,6 +288,15 @@ class EventStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS process_groups(
+                    task_id TEXT NOT NULL,
+                    pgid INTEGER NOT NULL,
+                    ts TEXT NOT NULL,
+                    PRIMARY KEY(task_id, pgid)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
                 """
             )
 

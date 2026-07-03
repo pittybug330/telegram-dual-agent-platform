@@ -4,7 +4,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from telegram_dual_agent.orchestrator import Orchestrator
+from telegram_dual_agent.orchestrator import Orchestrator, _matches_any
 from telegram_dual_agent.persistence import EventStore
 from tests.helpers import assert_language_instruction
 
@@ -15,17 +15,19 @@ class FakeRuntime:
         self.codex_outputs = list(codex_outputs)
         self.execute_output = execute_output or {
             "text": "changed files: app.py",
-            "fields": {"report": "done"},
+            "fields": {"verdict": "APPROVE", "report": "done"},
             "session_id": "codex-exec",
         }
         self.modes = []
         self.prompts = []
         self.claude_prompts = []
+        self.claude_contexts = []
         self.executed = False
         self.repo_path = None
 
     def claude_turn(self, prompt, ctx):
         self.claude_prompts.append(prompt)
+        self.claude_contexts.append(ctx)
         return self.claude_outputs.pop(0)
 
     def codex_turn(self, prompt, ctx, mode):
@@ -85,14 +87,49 @@ class BlockingExecuteRuntime(FakeRuntime):
         )
         self.execute_started = threading.Event()
         self.release_execute = threading.Event()
+        self.execute_calls = 0
 
     def codex_turn(self, prompt, ctx, mode):
         if mode == "execute":
             self.executed = True
+            self.execute_calls += 1
             self.execute_started.set()
             self.release_execute.wait(timeout=2)
             return self.execute_output
         return super().codex_turn(prompt, ctx, mode)
+
+
+class AbortAfterReviewRuntime(FakeRuntime):
+    def __init__(self, store, task_id_holder):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "PROPOSING"}, "text": "Plan", "session_id": "c1"},
+                {"fields": {"status": "AGREED"}, "text": "Should not be used", "session_id": "c2"},
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "CHANGES_REQUESTED"}, "text": "Needs revision", "session_id": "x1"},
+            ],
+        )
+        self.store = store
+        self.task_id_holder = task_id_holder
+
+    def codex_turn(self, prompt, ctx, mode):
+        result = super().codex_turn(prompt, ctx, mode)
+        self.store.update_task(self.task_id_holder["task_id"], status="ABORTED")
+        return result
+
+
+class InvalidReviewRuntime(FakeRuntime):
+    def __init__(self):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "PROPOSING"}, "text": "Plan", "session_id": "c1"},
+            ],
+            codex_outputs=[],
+        )
+
+    def codex_turn(self, prompt, ctx, mode):
+        raise ValueError("Invalid verdict 'APPROVED'")
 
 
 class OverlapDetectingRuntime:
@@ -260,6 +297,11 @@ class DynamicSkillCatalog:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_scope_glob_star_does_not_cross_slashes_but_double_star_does(self):
+        self.assertTrue(_matches_any("src/app.py", ["src/*"]))
+        self.assertFalse(_matches_any("src/a/b.py", ["src/*"]))
+        self.assertTrue(_matches_any("src/a/b.py", ["src/**"]))
+
     def test_planning_prompt_requires_repo_relative_paths(self):
         orchestrator = Orchestrator(EventStore(":memory:"), FakeRuntime([], []), FakeMessenger())
 
@@ -331,6 +373,25 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual([m[0] for m in messenger.messages[:3]], ["claude", "codex", "claude"])
             self.assertEqual(messenger.approvals[0][0], task_id)
 
+    def test_claude_revision_context_resumes_latest_claude_session_and_prompt_keeps_original_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {"fields": {"status": "PROPOSING"}, "text": "Plan", "session_id": "c1"},
+                    {"fields": {"status": "AGREED"}, "text": "Final agreed", "session_id": "c2"},
+                ],
+                codex_outputs=[
+                    {"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"},
+                ],
+            )
+
+            Orchestrator(store, runtime, FakeMessenger()).start_task("/repo", "Build original task", user_id=42)
+
+            self.assertEqual(runtime.claude_contexts[1]["claude_session_id"], "c1")
+            self.assertIn("ORIGINAL USER TASK:", runtime.claude_prompts[1])
+            self.assertIn("Build original task", runtime.claude_prompts[1])
+
     def test_task_reaches_approval_after_claude_agreed_and_codex_approved(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -401,6 +462,39 @@ class OrchestratorTests(unittest.TestCase):
 
             self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
             self.assertEqual(messenger.approvals[0][0], task_id)
+
+    def test_invalid_agent_output_value_escalates_to_human_instead_of_failing_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            messenger = FakeMessenger()
+
+            task_id = Orchestrator(store, InvalidReviewRuntime(), messenger).start_task("/repo", "Build it", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
+            self.assertTrue(any("parse error" in message[1] for message in messenger.messages))
+            self.assertEqual(messenger.approvals[0][0], task_id)
+
+    def test_discussion_abort_between_rounds_does_not_enter_awaiting_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id_holder = {}
+            runtime = AbortAfterReviewRuntime(store, task_id_holder)
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+
+            task_id = store.create_task(repo_path="/repo")
+            task_id_holder["task_id"] = task_id
+            orchestrator._append_event(
+                task_id,
+                actor="human",
+                event_type="plan",
+                payload={"text": "Build it", "user_id": 42},
+            )
+            orchestrator._run_discussion(task_id, "Build it", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "ABORTED")
+            self.assertEqual(messenger.approvals, [])
+            self.assertNotIn("AWAITING_APPROVAL", [message[1] for message in messenger.messages])
 
     def test_execute_requires_valid_approval_nonce_and_user(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,6 +599,31 @@ class OrchestratorTests(unittest.TestCase):
             contract_events = [event for event in store.list_events(task_id) if event["type"] == "plan_contract"]
             self.assertEqual(contract_events[0]["payload"]["allowed_paths"], ["nicoletravel/**"])
 
+    def test_approval_request_shows_allowed_paths_and_acceptance_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["nicoletravel/**"],
+                            "acceptance": "Travel blog exists",
+                        },
+                        "text": "Build nicoletravel",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+
+            Orchestrator(store, runtime, messenger).start_task("/repo", "Create nicoletravel", user_id=42)
+
+            self.assertIn("allowed_paths:", messenger.approvals[0][2])
+            self.assertIn("- nicoletravel/**", messenger.approvals[0][2])
+            self.assertIn("acceptance: Travel blog exists", messenger.approvals[0][2])
+
     def test_approval_prepare_failure_marks_task_failed_and_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -546,12 +665,26 @@ class OrchestratorTests(unittest.TestCase):
             store = EventStore(Path(tmp) / "events.sqlite3")
             worktrees = FakeWorktreeManager(worktree_path=Path(tmp) / "cleanup-worktree")
             task_id = store.create_task(repo_path="/repo")
-            store.update_task(task_id, worktree_path="/worktree", branch="codex/task-1")
+            store.update_task(task_id, status="DONE", worktree_path="/worktree", branch="codex/task-1")
             orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger(), worktree_manager=worktrees)
 
             orchestrator.cleanup(task_id)
 
             self.assertEqual(worktrees.cleaned, [("/repo", "/worktree", "codex/task-1")])
+
+    def test_cleanup_rejects_active_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            worktrees = FakeWorktreeManager(worktree_path=Path(tmp) / "cleanup-worktree")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="EXECUTING", worktree_path="/worktree", branch="codex/task-1")
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger, worktree_manager=worktrees)
+
+            orchestrator.cleanup(task_id)
+
+            self.assertEqual(worktrees.cleaned, [])
+            self.assertTrue(any("active" in message[1] for message in messenger.messages))
 
     def test_inject_records_human_guidance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -680,7 +813,8 @@ class OrchestratorTests(unittest.TestCase):
 
             prompt = orchestrator._build_execution_prompt(task_id)
 
-            self.assertIn("complete the ORIGINAL USER TASK", prompt)
+            self.assertIn("PLAN.md in this repository is the sole authoritative execution contract", prompt)
+            self.assertIn("ORIGINAL USER TASK only as background context", prompt)
             self.assertIn("empty repository is a normal starting point", prompt)
             self.assertIn("must not return zero changes", prompt)
             self.assertIn("create the files needed to satisfy the original task", prompt)
@@ -850,6 +984,27 @@ class OrchestratorTests(unittest.TestCase):
             self.assertNotIn("AVAILABLE SKILLS", runtime.claude_prompts[0])
             self.assertFalse(any("RELEVANT SKILLS" in prompt for _, prompt in runtime.prompts))
 
+    def test_selected_skill_docs_uses_latest_non_empty_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            catalog = FakeSkillCatalog(resolved=[{"name": "careful", "body": "Careful body"}])
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger(), skill_catalog=catalog)
+            orchestrator._append_event(
+                task_id,
+                actor="system",
+                event_type="skill_selection",
+                payload={"selected_skills": ["careful"], "dropped_skills": []},
+            )
+            orchestrator._append_event(
+                task_id,
+                actor="system",
+                event_type="skill_selection",
+                payload={"selected_skills": [], "dropped_skills": []},
+            )
+
+            self.assertEqual(orchestrator._selected_skill_docs(task_id), [{"name": "careful", "body": "Careful body"}])
+
     def test_approval_without_any_diff_does_not_mark_task_done(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -932,6 +1087,41 @@ class OrchestratorTests(unittest.TestCase):
             self.assertTrue(result)
             self.assertEqual(store.get_task(task_id)["status"], "DONE")
 
+    def test_scope_gate_handles_unicode_space_paths_and_untracked_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["*.md", "my file.txt", "newdir/**"],
+                            "acceptance": "Files exist",
+                        },
+                        "text": "Create files",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["說明.md", "my file.txt", "newdir/a.js"],
+                ),
+                reporter=FakeReporter(),
+            )
+            task_id = orchestrator.start_task("/repo", "Create files", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(result)
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
+
     def test_scope_gate_blocks_changes_outside_allowed_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -1002,7 +1192,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertTrue(result)
             self.assertEqual(store.get_task(task_id)["status"], "DONE")
 
-    def test_scope_gate_skips_when_allowed_paths_missing(self):
+    def test_scope_gate_blocks_when_allowed_paths_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
             runtime = FakeRuntime(
@@ -1025,8 +1215,9 @@ class OrchestratorTests(unittest.TestCase):
 
             result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
 
-            self.assertTrue(result)
-            self.assertEqual(store.get_task(task_id)["status"], "DONE")
+            self.assertFalse(result)
+            self.assertEqual(store.get_task(task_id)["status"], "SCOPE_VIOLATION")
+            self.assertTrue(any("did not declare allowed_paths" in message[1] for message in messenger.messages))
 
     def test_execute_changes_requested_does_not_mark_task_done(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1049,7 +1240,30 @@ class OrchestratorTests(unittest.TestCase):
             self.assertFalse(result)
             self.assertEqual(store.get_task(task_id)["status"], "FAILED")
             self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
-            self.assertTrue(any("execution did not complete" in message[1].lower() for message in messenger.messages))
+            self.assertTrue(any("execution verdict" in message[1].lower() for message in messenger.messages))
+
+    def test_execute_missing_verdict_does_not_mark_task_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED"}, "text": "Agreed", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+                execute_output={
+                    "text": "No structured verdict",
+                    "fields": {},
+                    "session_id": "codex-exec",
+                },
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(result)
+            self.assertEqual(store.get_task(task_id)["status"], "FAILED")
+            self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
+            self.assertTrue(any("verdict was missing" in message[1].lower() for message in messenger.messages))
 
     def test_start_task_rejects_when_another_task_is_active(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1104,6 +1318,31 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(registry.aborted, [task_id])
             self.assertEqual(store.get_task(task_id)["status"], "ABORTED")
             self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
+
+    def test_concurrent_approve_same_nonce_executes_once_and_does_not_fail_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = BlockingExecuteRuntime()
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            nonce = messenger.approvals[0][1]
+            results = []
+
+            first = threading.Thread(target=lambda: results.append(orchestrator.approve(task_id, nonce=nonce, user_id=42)))
+            second = threading.Thread(target=lambda: results.append(orchestrator.approve(task_id, nonce=nonce, user_id=42)))
+            first.start()
+            self.assertTrue(runtime.execute_started.wait(timeout=1))
+            second.start()
+            second.join(timeout=1)
+            runtime.release_execute.set()
+            first.join(timeout=1)
+
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertEqual(runtime.execute_calls, 1)
+            self.assertEqual(sorted(results), [False, True])
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
 
     def test_approval_checks_for_abort_after_posting_report_before_marking_done(self):
         with tempfile.TemporaryDirectory() as tmp:

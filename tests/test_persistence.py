@@ -90,6 +90,24 @@ class EventStoreTests(unittest.TestCase):
             self.assertEqual(journal_mode.lower(), "wal")
             self.assertGreaterEqual(busy_timeout, 5000)
 
+    def test_events_table_has_task_id_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+
+            with store._connect() as conn:
+                indexes = {row[1] for row in conn.execute("PRAGMA index_list(events)").fetchall()}
+
+            self.assertIn("idx_events_task_id", indexes)
+
+    def test_record_approval_is_single_use_atomic_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            nonce = store.create_approval(task_id=task_id, user_id=42)
+
+            self.assertTrue(store.record_approval(task_id=task_id, nonce=nonce, user_id=42, decision="approve"))
+            self.assertFalse(store.record_approval(task_id=task_id, nonce=nonce, user_id=42, decision="approve"))
+
 
 if __name__ == "__main__":
     unittest.main()

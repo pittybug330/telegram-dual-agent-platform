@@ -35,6 +35,7 @@ class AppConfig:
     codex_skills_dir: str = str(Path.home() / ".codex" / "skills")
     max_skills: int = 3
     max_skill_bytes: int = 6144
+    agent_turn_timeout: int = 600
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AppConfig":
@@ -59,6 +60,7 @@ class AppConfig:
             codex_skills_dir=str(source.get("CODEX_SKILLS_DIR") or Path.home() / ".codex" / "skills"),
             max_skills=int(source.get("MAX_SKILLS", "3")),
             max_skill_bytes=int(source.get("MAX_SKILL_BYTES", "6144")),
+            agent_turn_timeout=int(source.get("AGENT_TURN_TIMEOUT", "600")),
         )
 
 

@@ -15,7 +15,6 @@ def run_in_background(fn) -> None:
 class BotApp:
     def __init__(self, *, repo_path: str, store, orchestrator, messenger, task_runner=None):
         self.repo_path = repo_path
-        self.store = store
         self.orchestrator = orchestrator
         self.messenger = messenger
         self.submit = _submitter(task_runner or run_inline)

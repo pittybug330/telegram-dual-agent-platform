@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from .reporting import redact_secrets
 
 
 @dataclass(frozen=True)
@@ -97,7 +100,7 @@ class TelegramAdapter:
         self.transport.send_message(
             token=self.codex_token,
             chat_id=self.chat_id,
-            text=summary,
+            text=redact_secrets(summary),
             reply_markup=reply_markup,
         )
 
@@ -107,12 +110,17 @@ class TelegramAdapter:
             user_id = int(message.get("from", {}).get("id", 0))
             if user_id != self.owner_user_id:
                 return None
+            if not self._chat_allowed(message.get("chat", {})):
+                return None
             return self._parse_text_command(message.get("text", ""), user_id=user_id)
 
         callback = update.get("callback_query")
         if callback:
             user_id = int(callback.get("from", {}).get("id", 0))
             if user_id != self.owner_user_id:
+                return None
+            message = callback.get("message")
+            if isinstance(message, dict) and not self._chat_allowed(message.get("chat", {})):
                 return None
             parts = str(callback.get("data", "")).split(":", 2)
             if len(parts) != 3:
@@ -136,8 +144,16 @@ class TelegramAdapter:
         return TelegramCommand(name=command, arg=arg.strip(), user_id=user_id)
 
     def _send_chunked(self, *, token: str, text: str) -> None:
-        for chunk in _chunks(text, 4096):
+        for chunk in _chunks(redact_secrets(text), 4096):
             self.transport.send_message(token=token, chat_id=self.chat_id, text=chunk)
+
+    def _chat_allowed(self, chat: dict) -> bool:
+        if not chat:
+            return True
+        chat_id = int(chat.get("id", 0))
+        if chat_id == self.chat_id:
+            return True
+        return chat.get("type") == "private" and chat_id == self.owner_user_id
 
 
 def _chunks(text: str, size: int):
@@ -188,30 +204,73 @@ class TelegramPoller:
             print(str(exc), file=sys.stderr)
             self.sleep(self.backoff_seconds)
             return
-        max_seen = offset - 1
         for update in updates:
-            max_seen = max(max_seen, int(update.get("update_id", max_seen)))
-            if not self._accepts_update(label, update):
-                continue
-            command = self.adapter.parse_update(update)
-            if command is not None:
-                if command.callback_query_id:
-                    self.adapter.transport.answer_callback_query(
-                        token=token,
-                        callback_query_id=command.callback_query_id,
-                        text="Received",
-                    )
-                self.app.handle_command(command)
-        if updates:
-            self.store.set_meta(offset_key, str(max_seen + 1))
+            update_id = int(update.get("update_id", offset - 1))
+            try:
+                if not self._accepts_update(label, update):
+                    continue
+                command = self.adapter.parse_update(update)
+                if command is not None:
+                    if command.callback_query_id:
+                        try:
+                            self.adapter.transport.answer_callback_query(
+                                token=token,
+                                callback_query_id=command.callback_query_id,
+                                text="Received",
+                            )
+                        except Exception as exc:
+                            print(f"Telegram answerCallbackQuery failed: {exc}", file=sys.stderr)
+                    try:
+                        self.app.handle_command(command)
+                    except Exception as exc:
+                        print(f"Command handling failed: {exc}", file=sys.stderr)
+                        try:
+                            self.adapter.post_system_message(f"Command failed: {exc}")
+                        except Exception as send_exc:
+                            print(f"Telegram error report failed: {send_exc}", file=sys.stderr)
+            finally:
+                self.store.set_meta(offset_key, str(update_id + 1))
 
     def run_forever(self) -> None:
+        if len(self.tokens) > 1:
+            self._run_tokens_forever()
+            return
         while True:
             try:
                 self.poll_once()
             except TelegramPollingConflict as exc:
                 print(str(exc), file=sys.stderr)
                 return
+            except Exception as exc:
+                print(f"Telegram polling failed: {exc}", file=sys.stderr)
+                self.sleep(self.backoff_seconds)
+
+    def _run_tokens_forever(self) -> None:
+        stop = threading.Event()
+        threads = [
+            threading.Thread(target=self._run_token_forever, args=(label, token, stop), daemon=True)
+            for label, token in self.tokens.items()
+        ]
+        for thread in threads:
+            thread.start()
+        while not stop.is_set():
+            if not any(thread.is_alive() for thread in threads):
+                return
+            self.sleep(0.1)
+        for thread in threads:
+            thread.join(timeout=1)
+
+    def _run_token_forever(self, label: str, token: str, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                self._poll_token(label=label, token=token)
+            except TelegramPollingConflict as exc:
+                print(str(exc), file=sys.stderr)
+                stop.set()
+                return
+            except Exception as exc:
+                print(f"Telegram polling failed: {exc}", file=sys.stderr)
+                self.sleep(self.backoff_seconds)
 
     def _accepts_update(self, label: str, update: dict) -> bool:
         if label == "claude":
@@ -226,9 +285,38 @@ class TelegramPoller:
         return True
 
 
-def _read_ok_response(url: str, *, data: bytes) -> dict:
-    raw = urllib.request.urlopen(url, data=data, timeout=30).read()
+def _read_ok_response(url: str, *, data: bytes, retry: bool = True) -> dict:
+    try:
+        raw = urllib.request.urlopen(url, data=data, timeout=30).read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429 and retry:
+            retry_after = _retry_after(exc)
+            time.sleep(retry_after)
+            return _read_ok_response(url, data=data, retry=False)
+        raise TelegramTransientError(f"Telegram API HTTP error {exc.code}: {_http_error_body(exc)}") from exc
+    except urllib.error.URLError as exc:
+        raise TelegramTransientError(f"Telegram API network error: {exc.reason}") from exc
     payload = json.loads(raw.decode())
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram API call failed: {payload}")
     return payload
+
+
+def _retry_after(exc: urllib.error.HTTPError) -> float:
+    try:
+        payload = json.loads(_http_error_body(exc))
+    except json.JSONDecodeError:
+        return 1.0
+    parameters = payload.get("parameters", {}) if isinstance(payload, dict) else {}
+    retry_after = parameters.get("retry_after", 1)
+    try:
+        return float(retry_after)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _http_error_body(exc: urllib.error.HTTPError) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        return str(exc)

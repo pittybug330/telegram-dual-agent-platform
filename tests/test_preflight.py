@@ -1,10 +1,11 @@
 import unittest
+from unittest.mock import patch
 
-from telegram_dual_agent.preflight import PreflightChecker
+from telegram_dual_agent.preflight import PreflightChecker, _command_output
 
 
 class PreflightTests(unittest.TestCase):
-    def test_reports_missing_commands_and_configuration(self):
+    def test_reports_missing_commands_only(self):
         checker = PreflightChecker(
             which=lambda name: "/bin/" + name if name in {"claude", "git"} else None,
             env={
@@ -18,7 +19,6 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("Install or expose command on PATH: codex", result.messages)
         self.assertIn("Install or expose command on PATH: python3", result.messages)
-        self.assertIn("Set required environment variable: TELEGRAM_CODEX_BOT_TOKEN", result.messages)
 
     def test_passes_when_all_commands_and_env_exist(self):
         checker = PreflightChecker(
@@ -64,8 +64,18 @@ class PreflightTests(unittest.TestCase):
         result = checker.check()
 
         self.assertFalse(result.ok)
-        self.assertIn("Codex CLI is missing required exec flag: --output-schema", result.messages)
-        self.assertIn("Codex CLI is missing required exec flag: --json", result.messages)
+        self.assertIn("Codex CLI is missing required capability: codex exec flag --output-schema", result.messages)
+        self.assertIn("Codex CLI is missing required capability: codex exec flag --json", result.messages)
+
+    def test_command_output_uses_timeout(self):
+        class Completed:
+            stdout = "out"
+            stderr = "err"
+
+        with patch("telegram_dual_agent.preflight.subprocess.run", return_value=Completed()) as run:
+            self.assertEqual(_command_output(["codex", "exec", "--help"]), "out\nerr")
+
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
 
 if __name__ == "__main__":

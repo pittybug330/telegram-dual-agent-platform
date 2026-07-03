@@ -68,6 +68,16 @@ class SkillCatalogTests(unittest.TestCase):
             self.assertEqual([item["name"] for item in resolved], ["careful"])
             self.assertEqual(dropped, ["missing", "extra"])
 
+    def test_resolve_rejects_dot_path_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = SkillCatalog(root / "index.md", root / "claude", root / "codex")
+
+            resolved, dropped = catalog.resolve([".", ".."])
+
+            self.assertEqual(resolved, [])
+            self.assertEqual(dropped, [".", ".."])
+
     def test_resolve_truncates_skill_body_to_byte_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

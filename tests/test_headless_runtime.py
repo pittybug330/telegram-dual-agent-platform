@@ -80,7 +80,8 @@ class HeadlessRuntimeTests(unittest.TestCase):
         self.assertIn("rather than APPROVE", CODEX_REVIEWER_PROMPT)
 
     def test_codex_executor_prompt_prevents_creation_task_noop(self):
-        self.assertIn("complete the ORIGINAL USER TASK", CODEX_EXECUTOR_PROMPT)
+        self.assertIn("PLAN.md as the sole authoritative execution contract", CODEX_EXECUTOR_PROMPT)
+        self.assertIn("ORIGINAL USER TASK only as background context", CODEX_EXECUTOR_PROMPT)
         self.assertIn("empty repository is a normal starting point", CODEX_EXECUTOR_PROMPT)
         self.assertIn("must not return zero changes", CODEX_EXECUTOR_PROMPT)
 

@@ -28,6 +28,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.codex_skills_dir, str(Path.home() / ".codex" / "skills"))
         self.assertEqual(config.max_skills, 3)
         self.assertEqual(config.max_skill_bytes, 6144)
+        self.assertEqual(config.agent_turn_timeout, 600)
 
     def test_config_loads_skill_settings_from_environment(self):
         config = AppConfig.from_env(
@@ -43,6 +44,7 @@ class ConfigTests(unittest.TestCase):
                 "CODEX_SKILLS_DIR": "/codex/skills",
                 "MAX_SKILLS": "2",
                 "MAX_SKILL_BYTES": "1024",
+                "AGENT_TURN_TIMEOUT": "120",
             }
         )
 
@@ -52,6 +54,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.codex_skills_dir, "/codex/skills")
         self.assertEqual(config.max_skills, 2)
         self.assertEqual(config.max_skill_bytes, 1024)
+        self.assertEqual(config.agent_turn_timeout, 120)
         self.assertEqual(config.event_db_path, str(Path.home() / ".telegram-dual-agent" / "events.sqlite3"))
 
     def test_config_can_set_state_dir_for_default_event_database(self):

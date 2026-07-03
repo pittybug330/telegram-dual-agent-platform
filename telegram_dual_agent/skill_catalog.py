@@ -45,7 +45,7 @@ class SkillCatalog:
         return resolved, dropped
 
     def _skill_path(self, name: str) -> Path | None:
-        if not name or "/" in name or "\\" in name:
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
             return None
         for root in [self.claude_skills_dir, self.codex_skills_dir]:
             path = root / name / "SKILL.md"

@@ -8,6 +8,7 @@ import subprocess
 SECRET_PATTERNS = [
     re.compile(r"(sk-[A-Za-z0-9_-]{8,})"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
+    re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE),
     re.compile(r"((?:api|access|secret|token|key)[_-]?[A-Za-z0-9]*\s*=\s*)[^\s]+", re.IGNORECASE),
 ]
@@ -53,9 +54,9 @@ def redact_secrets(text: str) -> str:
 class GitReporter:
     def build(self, *, repo_path: str | Path, tests: str, risks: list[str]) -> str:
         repo = Path(repo_path)
-        changed_files = self._changed_files(repo)
+        changed_files = git_changed_paths(repo)
         diff_stat = self._git(repo, "diff", "HEAD", "--stat")
-        status = self._git(repo, "status", "--porcelain")
+        status = "\n".join(_git_status_lines(repo))
         if status:
             diff_stat = (diff_stat.rstrip() + "\n\nStatus:\n" + status).strip()
         diff_stat = diff_stat or "No diff"
@@ -68,18 +69,7 @@ class GitReporter:
 
     def has_changes(self, *, repo_path: str | Path) -> bool:
         repo = Path(repo_path)
-        return bool(self._git(repo, "status", "--porcelain").strip())
-
-    def _changed_files(self, repo: Path) -> list[str]:
-        files: list[str] = []
-        for line in self._git(repo, "status", "--porcelain").splitlines():
-            if not line:
-                continue
-            path = line[3:] if len(line) > 3 else line
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1]
-            files.append(path)
-        return files
+        return bool(git_changed_paths(repo))
 
     def _git(self, cwd: Path, *args: str) -> str:
         completed = subprocess.run(
@@ -91,3 +81,36 @@ class GitReporter:
             text=True,
         )
         return completed.stdout
+
+
+def git_changed_paths(repo: str | Path) -> list[str]:
+    return [path for _, path in git_status_entries(repo)]
+
+
+def git_status_entries(repo: str | Path) -> list[tuple[str, str]]:
+    completed = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=Path(repo),
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    chunks = completed.stdout.decode("utf-8", errors="replace").split("\0")
+    entries: list[tuple[str, str]] = []
+    index = 0
+    while index < len(chunks):
+        chunk = chunks[index]
+        index += 1
+        if not chunk:
+            continue
+        status = chunk[:2]
+        path = chunk[3:]
+        if status[0] in {"R", "C"} or status[1] in {"R", "C"}:
+            if index < len(chunks):
+                index += 1
+        entries.append((status, path))
+    return entries
+
+
+def _git_status_lines(repo: str | Path) -> list[str]:
+    return [f"{status} {path}" for status, path in git_status_entries(repo)]

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from telegram_dual_agent import __main__ as main_module
 from telegram_dual_agent.instance_lock import InstanceLock
+from telegram_dual_agent.persistence import EventStore
 
 
 class MainTests(unittest.TestCase):
@@ -108,6 +109,70 @@ class MainTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertIsNone(captured["skill_catalog"])
+
+    def test_main_passes_agent_turn_timeout_to_process_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            env = {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "EVENT_DB_PATH": str(db_path),
+                "SKILLS_ENABLED": "off",
+                "AGENT_TURN_TIMEOUT": "123",
+            }
+            captured = {}
+
+            class FakeProcessRunner:
+                def __init__(self, *, registry=None, timeout=600):
+                    captured["timeout"] = timeout
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main_module.PreflightChecker, "check", return_value=type("Check", (), {"ok": True, "messages": []})()),
+                patch.object(main_module, "ProcessRunner", FakeProcessRunner),
+                patch.object(main_module.TelegramPoller, "run_forever", return_value=None),
+            ):
+                exit_code = main_module.main()
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(captured["timeout"], 123)
+
+    def test_main_posts_restart_notice_for_interrupted_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            store = EventStore(db_path)
+            store.create_task(repo_path="/repo")
+            sent = []
+            env = {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "EVENT_DB_PATH": str(db_path),
+                "SKILLS_ENABLED": "off",
+            }
+
+            class FakeAdapter:
+                def __init__(self, **kwargs):
+                    pass
+
+                def post_system_message(self, text):
+                    sent.append(text)
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main_module.PreflightChecker, "check", return_value=type("Check", (), {"ok": True, "messages": []})()),
+                patch.object(main_module, "TelegramAdapter", FakeAdapter),
+                patch.object(main_module.TelegramPoller, "run_forever", return_value=None),
+            ):
+                exit_code = main_module.main()
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(sent, ["重啟:1 個中斷任務標為 FAILED"])
 
 
 if __name__ == "__main__":

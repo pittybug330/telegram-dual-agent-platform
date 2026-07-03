@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .reporting import redact_secrets
+
 
 class TranscriptWriter:
     def __init__(self, directory: str | Path):
@@ -19,9 +21,9 @@ class TranscriptWriter:
             if fields:
                 handle.write("fields:\n")
                 for key, value in sorted(fields.items()):
-                    handle.write(f"- {key}: {value}\n")
+                    handle.write(f"- {key}: {redact_secrets(str(value))}\n")
                 handle.write("\n")
             text = payload.get("text")
             if text:
-                handle.write(str(text).rstrip() + "\n\n")
+                handle.write(redact_secrets(str(text).rstrip()) + "\n\n")
         return path

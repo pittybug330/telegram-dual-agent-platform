@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from telegram_dual_agent.reporting import GitReporter, build_redacted_report
+from telegram_dual_agent.reporting import GitReporter, build_redacted_report, git_changed_paths
 
 
 class ReportingTests(unittest.TestCase):
@@ -67,6 +67,42 @@ class ReportingTests(unittest.TestCase):
             self.assertIn("app.py", report)
             self.assertIn("new.py", report)
             self.assertNotIn("No diff", report)
+
+    def test_git_reporter_decodes_porcelain_z_paths_and_expands_untracked_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "base.txt").write_text("base\n")
+            self._git(repo, "add", "base.txt")
+            self._git(repo, "commit", "-m", "initial")
+            (repo / "說明.md").write_text("hello\n")
+            (repo / "my file.txt").write_text("hello\n")
+            (repo / "newdir").mkdir()
+            (repo / "newdir" / "a.js").write_text("console.log(1)\n")
+
+            report = GitReporter().build(repo_path=repo, tests="tests OK", risks=[])
+
+            self.assertIn("說明.md", report)
+            self.assertIn("my file.txt", report)
+            self.assertIn("newdir/a.js", report)
+            self.assertNotIn('"\\350', report)
+            self.assertNotIn("- newdir/\n", report)
+            self.assertNotIn("?? newdir/\n", report)
+
+    def test_git_changed_paths_returns_new_path_for_renames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "old.txt").write_text("base\n")
+            self._git(repo, "add", "old.txt")
+            self._git(repo, "commit", "-m", "initial")
+            self._git(repo, "mv", "old.txt", "new.txt")
+
+            self.assertEqual(git_changed_paths(repo), ["new.txt"])
 
     def _git(self, cwd, *args):
         subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

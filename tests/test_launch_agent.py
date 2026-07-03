@@ -26,7 +26,7 @@ class LaunchAgentTests(unittest.TestCase):
         )
         self.assertEqual(plist["WorkingDirectory"], "/Users/test/work/personal/telegram-dual-agent-platform")
         self.assertTrue(plist["RunAtLoad"])
-        self.assertTrue(plist["KeepAlive"])
+        self.assertEqual(plist["KeepAlive"], {"SuccessfulExit": False})
         self.assertEqual(plist["ThrottleInterval"], 10)
         self.assertEqual(plist["StandardOutPath"], "/Users/test/work/personal/telegram-dual-agent-platform/logs/out.log")
         self.assertEqual(plist["StandardErrorPath"], "/Users/test/work/personal/telegram-dual-agent-platform/logs/err.log")

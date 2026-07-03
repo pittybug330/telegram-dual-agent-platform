@@ -1,7 +1,11 @@
 import subprocess
+import signal
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from telegram_dual_agent.persistence import EventStore
 from telegram_dual_agent.processes import ProcessRegistry, ProcessRunner
 
 
@@ -71,6 +75,47 @@ class ProcessRunnerTests(unittest.TestCase):
         with patch("telegram_dual_agent.processes.subprocess.Popen", return_value=proc):
             with self.assertRaisesRegex(RuntimeError, "stdout exceeded"):
                 runner.run(["claude", "-p", "secret prompt"])
+
+    def test_child_environment_removes_telegram_secrets(self):
+        proc = FakeCompletedProcess(returncode=0, stdout="ok")
+        captured = {}
+
+        def fake_popen(*args, **kwargs):
+            captured.update(kwargs)
+            return proc
+
+        with patch.dict(
+            "telegram_dual_agent.processes.os.environ",
+            {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "secret-claude",
+                "TELEGRAM_CODEX_BOT_TOKEN": "secret-codex",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "CODEX_AUTH": "keep-me",
+            },
+            clear=True,
+        ):
+            with patch("telegram_dual_agent.processes.subprocess.Popen", side_effect=fake_popen):
+                ProcessRunner().run(["claude", "-p", "prompt"])
+
+        self.assertNotIn("TELEGRAM_CLAUDE_BOT_TOKEN", captured["env"])
+        self.assertNotIn("TELEGRAM_CODEX_BOT_TOKEN", captured["env"])
+        self.assertNotIn("TELEGRAM_OWNER_USER_ID", captured["env"])
+        self.assertNotIn("TELEGRAM_CHAT_ID", captured["env"])
+        self.assertEqual(captured["env"]["CODEX_AUTH"], "keep-me")
+
+    def test_registry_reaps_persisted_orphan_process_groups(self):
+        killed = []
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            store.register_process_group(task_id="task-1", pgid=4321)
+            registry = ProcessRegistry(store=store, killpg=lambda pgid, sig: killed.append((pgid, sig)))
+
+            reaped = registry.reap_orphaned_process_groups()
+
+            self.assertEqual(reaped, [4321])
+            self.assertEqual(killed, [(4321, signal.SIGTERM), (4321, signal.SIGKILL)])
+            self.assertEqual(store.list_process_groups(), [])
 
 
 if __name__ == "__main__":

@@ -7,24 +7,38 @@ import threading
 from typing import Callable
 
 
+SENSITIVE_CHILD_ENV_KEYS = {
+    "TELEGRAM_CLAUDE_BOT_TOKEN",
+    "TELEGRAM_CODEX_BOT_TOKEN",
+    "TELEGRAM_OWNER_USER_ID",
+    "TELEGRAM_CHAT_ID",
+}
+
+
 class ProcessRegistry:
-    def __init__(self, *, killpg: Callable[[int, int], None] | None = None):
+    def __init__(self, *, killpg: Callable[[int, int], None] | None = None, store=None):
         self._pids_by_task: dict[str, set[int]] = {}
         self._killpg = killpg or os.killpg
+        self.store = store
         self._lock = threading.Lock()
 
     def register(self, *, task_id: str, pid: int) -> None:
         with self._lock:
             self._pids_by_task.setdefault(task_id, set()).add(pid)
+        if self.store is not None:
+            self.store.register_process_group(task_id=task_id, pgid=pid)
 
     def unregister(self, *, task_id: str, pid: int) -> None:
         with self._lock:
             pids = self._pids_by_task.get(task_id)
             if not pids:
-                return
-            pids.discard(pid)
-            if not pids:
-                self._pids_by_task.pop(task_id, None)
+                pids = set()
+            else:
+                pids.discard(pid)
+                if not pids:
+                    self._pids_by_task.pop(task_id, None)
+        if self.store is not None:
+            self.store.unregister_process_group(task_id=task_id, pgid=pid)
 
     def abort(self, task_id: str) -> None:
         with self._lock:
@@ -34,7 +48,25 @@ class ProcessRegistry:
             try:
                 self._killpg(pid, signal.SIGTERM)
             except ProcessLookupError:
-                continue
+                pass
+            if self.store is not None:
+                self.store.unregister_process_group(task_id=task_id, pgid=pid)
+
+    def reap_orphaned_process_groups(self) -> list[int]:
+        if self.store is None:
+            return []
+        reaped: list[int] = []
+        for row in self.store.list_process_groups():
+            task_id = str(row["task_id"])
+            pgid = int(row["pgid"])
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    self._killpg(pgid, sig)
+                except ProcessLookupError:
+                    break
+            self.store.clear_process_group(task_id=task_id, pgid=pgid)
+            reaped.append(pgid)
+        return reaped
 
     def running_task_ids(self) -> set[str]:
         with self._lock:
@@ -71,6 +103,9 @@ class ProcessRunner:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_child_env(),
             start_new_session=True,
         )
         if self.registry and registry_task_id:
@@ -130,3 +165,7 @@ def _cap(text: str, max_chars: int) -> str:
     tail = max_chars - head
     omitted = len(text) - max_chars
     return f"{text[:head]}\n...[truncated {omitted} chars]...\n{text[-tail:]}"
+
+
+def _child_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key not in SENSITIVE_CHILD_ENV_KEYS}

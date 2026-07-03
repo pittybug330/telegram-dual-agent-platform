@@ -37,20 +37,23 @@ def main() -> int:
                 print(message, file=sys.stderr)
             return 2
 
-        store = EventStore(config.event_db_path)
-        interrupted = store.fail_interrupted_tasks()
-        for task_id in interrupted:
-            print(f"Marked interrupted task {task_id} as FAILED", file=sys.stderr)
         adapter = TelegramAdapter(
             claude_token=config.claude_token,
             codex_token=config.codex_token,
             owner_user_id=config.owner_user_id,
             chat_id=config.chat_id,
         )
-        registry = ProcessRegistry()
+        store = EventStore(config.event_db_path)
+        registry = ProcessRegistry(store=store)
+        reaped = registry.reap_orphaned_process_groups()
+        for pgid in reaped:
+            print(f"Reaped orphaned process group {pgid}", file=sys.stderr)
+        interrupted = store.fail_interrupted_tasks()
+        if interrupted:
+            adapter.post_system_message(f"重啟:{len(interrupted)} 個中斷任務標為 FAILED")
         runtime = HeadlessAgentRuntime(
             repo_path=config.repo_path,
-            runner=ProcessRunner(registry=registry),
+            runner=ProcessRunner(registry=registry, timeout=config.agent_turn_timeout),
             claude_bin=config.claude_bin,
             codex_bin=config.codex_bin,
         )
