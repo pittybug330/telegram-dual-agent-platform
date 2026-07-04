@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+import shutil
 import threading
 from typing import Any
 
@@ -12,6 +13,7 @@ from .reporting import git_changed_paths
 
 SCOPE_EXCEPTION_GLOBS = (
     "PLAN.md",
+    ".agent-refs/**",
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
@@ -35,6 +37,13 @@ SCOPE_EXCEPTION_GLOBS = (
 APPROVAL_WAITING_STATUSES = {"AWAITING_APPROVAL", "AWAITING_HUMAN"}
 DISCUSSION_STATUSES = {"IDLE", "REVIEWING", "AWAITING_APPROVAL", "AWAITING_HUMAN"}
 TERMINAL_STATUSES = {"DONE", "FAILED", "REJECTED", "ABORTED", "SCOPE_VIOLATION"}
+INTERVENTION_HELP = "介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止"
+GUIDANCE_ITEM_LIMIT = 2048
+GUIDANCE_BLOCK_LIMIT = 8192
+REFERENCE_ITEM_LIMIT = 4096
+REFERENCE_BLOCK_LIMIT = 16384
+REFERENCE_FILE_LIMIT = 10 * 1024 * 1024
+REFERENCE_FILE_COUNT_LIMIT = 20
 
 
 class Orchestrator:
@@ -162,14 +171,26 @@ class Orchestrator:
                     has_changes = any(not _is_contract_path(path) for path in changed_paths)
             self.messenger.post_agent_message("codex", report_text)
             if execution_failed:
-                self._set_terminal_status(task_id, "FAILED")
+                if not self.store.compare_and_set_task_status(
+                    task_id,
+                    from_statuses={"EXECUTING"},
+                    to_status="FAILED",
+                ):
+                    return False
+                self._clear_discussion_lock(task_id)
                 self.messenger.post_system_message(
                     f"Task {task_id} FAILED: execution verdict was {execution_verdict or 'missing'}."
                 )
                 return False
             violations, scope_reason = self._scope_violations(task_id, changed_paths)
             if violations:
-                self._set_terminal_status(task_id, "SCOPE_VIOLATION")
+                if not self.store.compare_and_set_task_status(
+                    task_id,
+                    from_statuses={"EXECUTING"},
+                    to_status="SCOPE_VIOLATION",
+                ):
+                    return False
+                self._clear_discussion_lock(task_id)
                 self._append_event(
                     task_id,
                     actor="system",
@@ -186,7 +207,13 @@ class Orchestrator:
                 )
                 return False
             if not has_changes:
-                self._set_terminal_status(task_id, "FAILED")
+                if not self.store.compare_and_set_task_status(
+                    task_id,
+                    from_statuses={"EXECUTING"},
+                    to_status="FAILED",
+                ):
+                    return False
+                self._clear_discussion_lock(task_id)
                 self.messenger.post_system_message(f"Task {task_id} FAILED: no file changes were produced.")
                 return False
             if not self.store.compare_and_set_task_status(task_id, from_statuses={"EXECUTING"}, to_status="DONE"):
@@ -196,6 +223,8 @@ class Orchestrator:
             return True
         except Exception as exc:
             if self._is_aborted(task_id):
+                return False
+            if self.store.get_task(task_id)["status"] != "EXECUTING":
                 return False
             self._set_terminal_status(task_id, "FAILED")
             self._append_event(task_id, actor="system", event_type="error", payload={"message": str(exc)})
@@ -228,25 +257,140 @@ class Orchestrator:
         return True
 
     def inject(self, task_id: str | None, text: str, *, user_id: int) -> None:
-        resolved_task_id = task_id or self._latest_active_task_id()
+        resolved_task_id = self._resolve_intervention_task_id(task_id)
+        if resolved_task_id is None:
+            self.messenger.post_system_message("先用 /task 建立任務")
+            return
+        status = self.store.get_task(resolved_task_id)["status"]
+        if status in TERMINAL_STATUSES:
+            self.messenger.post_system_message("任務已結束")
+            return
         self._append_event(
             resolved_task_id,
             actor="human",
-            event_type="inject",
+            event_type="guidance",
             payload={"text": text, "user_id": user_id},
         )
+        if status == "REVIEWING":
+            self.messenger.post_system_message("已記錄,將於下一輪納入討論")
+            return
+        if status == "EXECUTING":
+            self.messenger.post_system_message("執行中無法即時納入;要改向請用 /revise <說明>")
+            return
         self.messenger.post_system_message(f"Human guidance injected into task {resolved_task_id}")
         with self._discussion_lock(resolved_task_id):
             status = self.store.get_task(resolved_task_id)["status"]
             if status in APPROVAL_WAITING_STATUSES:
                 try:
-                    self._run_discussion(resolved_task_id, text, user_id=user_id)
+                    self._run_discussion(resolved_task_id, self._original_task_text(resolved_task_id), user_id=user_id)
                 except ValueError as exc:
                     self._escalate_to_human(
                         resolved_task_id,
                         user_id=user_id,
                         message=f"Agent output parse error; human guidance is required: {str(exc)[:500]}",
                     )
+
+    def ref(self, task_id: str | None, text: str, *, user_id: int) -> None:
+        resolved_task_id = self._resolve_intervention_task_id(task_id)
+        if resolved_task_id is None:
+            self.messenger.post_system_message("先用 /task 建立任務")
+            return
+        if self.store.get_task(resolved_task_id)["status"] in TERMINAL_STATUSES:
+            self.messenger.post_system_message("任務已結束")
+            return
+        self._append_event(
+            resolved_task_id,
+            actor="human",
+            event_type="reference",
+            payload={"kind": "text", "text": text, "user_id": user_id},
+        )
+        self.messenger.post_system_message(f"參考資料 #{self._reference_count(resolved_task_id)} 已加入,後續回合與執行都會帶上")
+
+    def ref_file(
+        self,
+        task_id: str | None,
+        *,
+        file_name: str,
+        mime_type: str,
+        size: int,
+        file_bytes: bytes,
+        caption: str,
+        user_id: int,
+    ) -> None:
+        resolved_task_id = self._resolve_intervention_task_id(task_id)
+        if resolved_task_id is None:
+            self.messenger.post_system_message("先 /task 建立任務再傳檔")
+            return
+        if self.store.get_task(resolved_task_id)["status"] in TERMINAL_STATUSES:
+            self.messenger.post_system_message("任務已結束")
+            return
+        actual_size = max(size, len(file_bytes))
+        if actual_size > REFERENCE_FILE_LIMIT:
+            self.messenger.post_system_message("檔案超過 10MB,已拒收")
+            return
+        if self._reference_file_count(resolved_task_id) >= REFERENCE_FILE_COUNT_LIMIT:
+            self.messenger.post_system_message("每個任務最多 20 個參考檔案,已拒收")
+            return
+        safe_name = self._unique_reference_file_name(resolved_task_id, file_name)
+        root = self._reference_storage_dir(resolved_task_id)
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / safe_name
+        path.write_bytes(file_bytes)
+        payload: dict[str, Any] = {
+            "kind": "file",
+            "path": str(path),
+            "file_name": safe_name,
+            "mime_type": mime_type or "application/octet-stream",
+            "size": actual_size,
+            "caption": caption,
+            "user_id": user_id,
+        }
+        excerpt = _text_excerpt_for_reference(safe_name, mime_type, file_bytes)
+        if excerpt is not None:
+            payload["text_excerpt"] = excerpt
+        self._append_event(resolved_task_id, actor="human", event_type="reference", payload=payload)
+        self.messenger.post_system_message(f"參考資料 #{self._reference_count(resolved_task_id)} 已加入,後續回合與執行都會帶上")
+
+    def revise(self, task_id: str | None, text: str, *, user_id: int) -> None:
+        resolved_task_id = self._resolve_intervention_task_id(task_id)
+        if resolved_task_id is None:
+            self.messenger.post_system_message("先用 /task 建立任務")
+            return
+        status = self.store.get_task(resolved_task_id)["status"]
+        if status in TERMINAL_STATUSES:
+            self.messenger.post_system_message("任務已結束")
+            return
+        self._append_event(
+            resolved_task_id,
+            actor="human",
+            event_type="redirect",
+            payload={"text": text, "user_id": user_id},
+        )
+        if status == "REVIEWING":
+            self.messenger.post_system_message("本輪結束後將依新方向重新規劃")
+            return
+        if status == "EXECUTING":
+            if not self.store.compare_and_set_task_status(
+                resolved_task_id,
+                from_statuses={"EXECUTING"},
+                to_status="REVIEWING",
+            ):
+                self.messenger.post_system_message("任務已結束")
+                return
+            if self.process_registry is not None:
+                self.process_registry.abort(resolved_task_id)
+            task = self.store.get_task(resolved_task_id)
+            if self.worktree_manager is not None and task.get("worktree_path"):
+                self.worktree_manager.reset(task["worktree_path"])
+        with self._discussion_lock(resolved_task_id):
+            try:
+                self._run_discussion(resolved_task_id, self._redirected_task_text(resolved_task_id), user_id=user_id)
+            except ValueError as exc:
+                self._escalate_to_human(
+                    resolved_task_id,
+                    user_id=user_id,
+                    message=f"Agent output parse error; human guidance is required: {str(exc)[:500]}",
+                )
 
     def abort(self, task_id: str, *, user_id: int) -> None:
         if self.process_registry is not None:
@@ -289,64 +433,99 @@ class Orchestrator:
         return self.summary(str(task["task_id"]))
 
     def _run_discussion(self, task_id: str, task_text: str, *, user_id: int) -> None:
-        if self._is_aborted(task_id):
-            return
-        claude_result = self.runtime.claude_turn(self._build_planning_prompt(task_text), self._context(task_id))
-        if self._is_aborted(task_id):
-            return
-        self._record_agent_turn(task_id, "claude", "plan", claude_result)
-        self._record_skill_selection(task_id, claude_result)
-        if not self.store.compare_and_set_task_status(
-            task_id,
-            from_statuses=DISCUSSION_STATUSES,
-            to_status="REVIEWING",
-        ):
-            return
-
-        last_prompt = claude_result["text"]
-        for round_number in range(1, self.max_rounds + 1):
+        redirect_watermark = self._max_event_id(task_id, "redirect")
+        redirect_restarts = 0
+        current_task_text = task_text
+        while True:
             if self._is_aborted(task_id):
                 return
-            codex_result = self.runtime.codex_turn(self._with_skill_block(task_id, last_prompt), self._context(task_id), mode="review")
+            claude_result = self.runtime.claude_turn(
+                self._build_planning_prompt(current_task_text, task_id=task_id),
+                self._context(task_id),
+            )
             if self._is_aborted(task_id):
                 return
-            self._record_agent_turn(task_id, "codex", "review", codex_result)
-            self.store.update_task(task_id, rounds=round_number)
+            self._record_agent_turn(task_id, "claude", "plan", claude_result)
+            self._record_skill_selection(task_id, claude_result)
+            if not self.store.compare_and_set_task_status(
+                task_id,
+                from_statuses=DISCUSSION_STATUSES,
+                to_status="REVIEWING",
+            ):
+                return
 
-            if codex_result["fields"].get("verdict") == "APPROVE":
-                if claude_result["fields"].get("status") == "AGREED":
-                    self._await_approval(task_id, user_id=user_id)
+            last_prompt = claude_result["text"]
+            restart = False
+            for round_number in range(1, self.max_rounds + 1):
+                if self._is_aborted(task_id):
                     return
-                claude_result = self.runtime.claude_turn(
-                    self._build_final_confirmation_prompt(codex_result["text"], task_id=task_id),
-                    self._context(task_id),
-                )
+                new_redirect_id = self._max_event_id(task_id, "redirect")
+                if new_redirect_id > redirect_watermark:
+                    redirect_restarts += 1
+                    if redirect_restarts > 3:
+                        self._escalate_to_human(task_id, user_id=user_id, message="改向超過 3 次,需要人工確認。")
+                        return
+                    redirect_watermark = new_redirect_id
+                    current_task_text = self._redirected_task_text(task_id)
+                    self.store.update_task(task_id, rounds=0)
+                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_restarts} 次改向)")
+                    restart = True
+                    break
+                codex_result = self.runtime.codex_turn(self._with_skill_block(task_id, last_prompt), self._context(task_id), mode="review")
+                if self._is_aborted(task_id):
+                    return
+                self._record_agent_turn(task_id, "codex", "review", codex_result)
+                self.store.update_task(task_id, rounds=round_number)
+                new_redirect_id = self._max_event_id(task_id, "redirect")
+                if new_redirect_id > redirect_watermark:
+                    redirect_restarts += 1
+                    if redirect_restarts > 3:
+                        self._escalate_to_human(task_id, user_id=user_id, message="改向超過 3 次,需要人工確認。")
+                        return
+                    redirect_watermark = new_redirect_id
+                    current_task_text = self._redirected_task_text(task_id)
+                    self.store.update_task(task_id, rounds=0)
+                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_restarts} 次改向)")
+                    restart = True
+                    break
+
+                if codex_result["fields"].get("verdict") == "APPROVE":
+                    if claude_result["fields"].get("status") == "AGREED":
+                        self._await_approval(task_id, user_id=user_id)
+                        return
+                    claude_result = self.runtime.claude_turn(
+                        self._build_final_confirmation_prompt(codex_result["text"], task_id=task_id),
+                        self._context(task_id),
+                    )
+                    if self._is_aborted(task_id):
+                        return
+                    self._record_agent_turn(task_id, "claude", "revise", claude_result)
+                    if claude_result["fields"].get("status") == "AGREED":
+                        self._await_approval(task_id, user_id=user_id)
+                        return
+                    last_prompt = claude_result["text"]
+                    continue
+
+                if codex_result["fields"].get("verdict") == "REJECT":
+                    self._escalate_to_human(
+                        task_id,
+                        user_id=user_id,
+                        message="Codex returned REJECT. Human guidance is required.",
+                    )
+                    return
+
+                if round_number >= self.max_rounds:
+                    break
+
+                claude_result = self.runtime.claude_turn(self._build_revision_prompt(codex_result["text"], task_id=task_id), self._context(task_id))
                 if self._is_aborted(task_id):
                     return
                 self._record_agent_turn(task_id, "claude", "revise", claude_result)
-                if claude_result["fields"].get("status") == "AGREED":
-                    self._await_approval(task_id, user_id=user_id)
-                    return
+                self._record_skill_selection(task_id, claude_result)
                 last_prompt = claude_result["text"]
+            if restart:
                 continue
-
-            if codex_result["fields"].get("verdict") == "REJECT":
-                self._escalate_to_human(
-                    task_id,
-                    user_id=user_id,
-                    message="Codex returned REJECT. Human guidance is required.",
-                )
-                return
-
-            if round_number >= self.max_rounds:
-                break
-
-            claude_result = self.runtime.claude_turn(self._build_revision_prompt(codex_result["text"], task_id=task_id), self._context(task_id))
-            if self._is_aborted(task_id):
-                return
-            self._record_agent_turn(task_id, "claude", "revise", claude_result)
-            self._record_skill_selection(task_id, claude_result)
-            last_prompt = claude_result["text"]
+            break
 
         self._escalate_to_human(
             task_id,
@@ -398,7 +577,8 @@ class Orchestrator:
             "Execution contract:\n"
             "allowed_paths:\n"
             f"{allowed_text}\n"
-            f"acceptance: {acceptance}"
+            f"acceptance: {acceptance}\n\n"
+            f"{INTERVENTION_HELP}"
         )
 
     def _latest_task_id(self) -> str:
@@ -412,6 +592,12 @@ class Orchestrator:
         if task is None:
             raise KeyError("No active task exists")
         return str(task["task_id"])
+
+    def _resolve_intervention_task_id(self, task_id: str | None) -> str | None:
+        if task_id:
+            return task_id
+        task = self.store.active_task()
+        return str(task["task_id"]) if task is not None else None
 
     def _record_agent_turn(self, task_id: str, actor: str, event_type: str, result: dict[str, Any]) -> None:
         self._append_event(
@@ -454,7 +640,7 @@ class Orchestrator:
         if status in TERMINAL_STATUSES:
             self._clear_discussion_lock(task_id)
 
-    def _build_planning_prompt(self, task_text: str) -> str:
+    def _build_planning_prompt(self, task_text: str, *, task_id: str | None = None) -> str:
         prompt = (
             "You are Claude Code acting as planner only. Do not edit files. "
             f"{LANGUAGE_INSTRUCTION}"
@@ -467,6 +653,7 @@ class Orchestrator:
             "For creation, build, or scaffold tasks, allowed_paths and acceptance are required.\n\n"
             f"TASK:\n{task_text}"
         )
+        prompt = self._with_intervention_blocks(task_id, prompt)
         if self.skill_catalog is None:
             return prompt
         skills = self.skill_catalog.list_for_prompt()
@@ -480,14 +667,14 @@ class Orchestrator:
 
     def _build_final_confirmation_prompt(self, codex_text: str, *, task_id: str | None = None) -> str:
         original_task = self._original_task_block(task_id)
-        return (
+        return self._with_intervention_blocks(task_id, (
             "Codex approved the current plan. Confirm whether you agree with the exact approved plan. "
             f"{LANGUAGE_INSTRUCTION}"
             "Return status AGREED only if no further changes are needed; otherwise return REVISED. "
             "Keep or refine allowed_paths and acceptance when they are part of the approved plan.\n\n"
             f"{original_task}"
             f"CODEX REVIEW:\n{codex_text}"
-        )
+        ))
 
     def _build_revision_prompt(self, codex_text: str, *, task_id: str | None = None) -> str:
         original_task = self._original_task_block(task_id)
@@ -498,6 +685,7 @@ class Orchestrator:
             f"{original_task}"
             f"CODEX REVIEW:\n{codex_text}"
         )
+        prompt = self._with_intervention_blocks(task_id, prompt)
         if self.skill_catalog is None:
             return prompt
         skills = self.skill_catalog.list_for_prompt()
@@ -540,10 +728,28 @@ class Orchestrator:
         original_task = _last_event_text(self.store.list_events(task_id), actor="human", event_type="plan")
         return f"ORIGINAL USER TASK:\n{original_task or '(missing)'}\n\n"
 
+    def _original_task_text(self, task_id: str) -> str:
+        return _last_event_text(self.store.list_events(task_id), actor="human", event_type="plan")
+
+    def _redirected_task_text(self, task_id: str) -> str:
+        redirects = [
+            event["payload"].get("text", "")
+            for event in self.store.list_events(task_id)
+            if event["type"] == "redirect" and isinstance(event["payload"].get("text"), str)
+        ]
+        redirect_text = "\n\n".join(text for text in redirects if text)
+        return (
+            f"{self._original_task_text(task_id)}\n\n"
+            "HUMAN REDIRECT (supersedes previous direction):\n"
+            f"{redirect_text}"
+        )
+
     def _write_plan_contract(self, task_id: str, worktree_path: str | Path) -> None:
         contract = self._plan_contract(task_id)
         plan_path = Path(worktree_path) / "PLAN.md"
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(_render_plan_contract(contract), encoding="utf-8")
+        self._copy_reference_files(task_id, Path(worktree_path))
         self._append_event(
             task_id,
             actor="system",
@@ -577,7 +783,11 @@ class Orchestrator:
             "approved_plan": _last_event_text(events, actor="claude"),
             "allowed_paths": allowed_paths,
             "acceptance": acceptance,
+            "references": self._plan_reference_lines(task_id),
         }
+
+    def _render_plan_contract_for_task(self, task_id: str) -> str:
+        return _render_plan_contract(self._plan_contract(task_id))
 
     def _scope_violations(self, task_id: str, changed_paths: list[str]) -> tuple[list[str], str]:
         allowed_paths = self._plan_contract(task_id)["allowed_paths"]
@@ -616,6 +826,7 @@ class Orchestrator:
             )
 
     def _with_skill_block(self, task_id: str, prompt: str) -> str:
+        prompt = self._with_intervention_blocks(task_id, prompt)
         skills = self._selected_skill_docs(task_id)
         if not skills:
             return prompt
@@ -640,6 +851,102 @@ class Orchestrator:
                 return skills
         return []
 
+    def _with_intervention_blocks(self, task_id: str | None, prompt: str) -> str:
+        if task_id is None:
+            return prompt
+        blocks = [block for block in (self._guidance_block(task_id), self._references_block(task_id)) if block]
+        if not blocks:
+            return prompt
+        return f"{prompt}\n\n" + "\n\n".join(blocks)
+
+    def _guidance_block(self, task_id: str) -> str:
+        events = [
+            event for event in self.store.list_events(task_id)
+            if event["type"] in {"guidance", "inject"} and isinstance(event["payload"].get("text"), str)
+        ][-5:]
+        if not events:
+            return ""
+        lines = []
+        for event in events:
+            lines.append(f"- {_truncate(str(event['payload']['text']), GUIDANCE_ITEM_LIMIT)}")
+        return _truncate_block("HUMAN GUIDANCE (follow these):\n" + "\n".join(lines), GUIDANCE_BLOCK_LIMIT)
+
+    def _references_block(self, task_id: str) -> str:
+        lines = self._reference_lines(task_id, agent_refs=False)
+        if not lines:
+            return ""
+        return _truncate_block(
+            "REFERENCES (provided by the human; fetch URLs if you are able):\n" + "\n".join(lines),
+            REFERENCE_BLOCK_LIMIT,
+        )
+
+    def _reference_lines(self, task_id: str, *, agent_refs: bool) -> list[str]:
+        lines = []
+        for event in self.store.list_events(task_id):
+            if event["type"] != "reference":
+                continue
+            payload = event["payload"]
+            if payload.get("kind") == "text":
+                lines.append(f"- {_truncate(str(payload.get('text', '')), REFERENCE_ITEM_LIMIT)}")
+            elif payload.get("kind") == "file":
+                file_name = str(payload.get("file_name", "reference"))
+                display_name = f".agent-refs/{file_name}" if agent_refs else file_name
+                if isinstance(payload.get("text_excerpt"), str):
+                    caption = str(payload.get("caption") or "")
+                    caption_text = f" caption: {caption}" if caption else ""
+                    lines.append(
+                        f"- file: {display_name} ({payload.get('mime_type')}, {payload.get('size')} bytes){caption_text}\n"
+                        f"  excerpt: {_truncate(str(payload['text_excerpt']), REFERENCE_ITEM_LIMIT)}"
+                    )
+                else:
+                    lines.append(
+                        f"- file: {display_name} ({payload.get('mime_type')}, {payload.get('size')} bytes) "
+                        "- 內容未內嵌,執行階段可於 .agent-refs/ 讀取"
+                    )
+        return lines
+
+    def _plan_reference_lines(self, task_id: str) -> list[str]:
+        return self._reference_lines(task_id, agent_refs=True)
+
+    def _copy_reference_files(self, task_id: str, worktree_path: Path) -> None:
+        refs_dir = worktree_path / ".agent-refs"
+        for event in self.store.list_events(task_id):
+            if event["type"] != "reference" or event["payload"].get("kind") != "file":
+                continue
+            source = Path(str(event["payload"].get("path", "")))
+            if not source.exists():
+                continue
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, refs_dir / str(event["payload"].get("file_name", source.name)))
+
+    def _reference_count(self, task_id: str) -> int:
+        return len([event for event in self.store.list_events(task_id) if event["type"] == "reference"])
+
+    def _reference_file_count(self, task_id: str) -> int:
+        return len([
+            event for event in self.store.list_events(task_id)
+            if event["type"] == "reference" and event["payload"].get("kind") == "file"
+        ])
+
+    def _reference_storage_dir(self, task_id: str) -> Path:
+        return Path(self.store.db_path).parent / "references" / task_id
+
+    def _unique_reference_file_name(self, task_id: str, file_name: str) -> str:
+        safe = _sanitize_reference_file_name(file_name)
+        root = self._reference_storage_dir(task_id)
+        candidate = safe
+        stem = Path(safe).stem
+        suffix = Path(safe).suffix
+        index = 2
+        while (root / candidate).exists():
+            candidate = f"{stem}-{index}{suffix}"
+            index += 1
+        return candidate
+
+    def _max_event_id(self, task_id: str, event_type: str) -> int:
+        ids = [int(event["id"]) for event in self.store.list_events(task_id) if event["type"] == event_type]
+        return max(ids) if ids else 0
+
 
 def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: str | None = None) -> str:
     for event in reversed(events):
@@ -653,6 +960,42 @@ def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: st
     return ""
 
 
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n[truncated]"
+
+
+def _truncate_block(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n[truncated]"
+
+
+def _sanitize_reference_file_name(file_name: str) -> str:
+    name = Path(file_name or "reference").name
+    kept = []
+    for char in name:
+        if char.isascii() and (char.isalnum() or char in "._-"):
+            kept.append(char)
+        elif "\u4e00" <= char <= "\u9fff":
+            kept.append(char)
+    safe = "".join(kept).replace("..", ".").strip(".")
+    return safe or "reference"
+
+
+def _text_excerpt_for_reference(file_name: str, mime_type: str, file_bytes: bytes) -> str | None:
+    suffix = Path(file_name).suffix.lower()
+    text_like = mime_type.startswith("text/") or suffix in {".md", ".txt", ".csv", ".json", ".yaml", ".toml"}
+    try:
+        text = file_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        if not text_like:
+            return None
+        text = file_bytes.decode("utf-8", errors="replace")
+    return _truncate(text, REFERENCE_ITEM_LIMIT)
+
+
 def _latest_session_id(events: list[dict[str, Any]], *, actor: str) -> str | None:
     for event in reversed(events):
         if event["actor"] == actor and event.get("session_id"):
@@ -664,6 +1007,8 @@ def _render_plan_contract(contract: dict[str, Any]) -> str:
     allowed_paths = contract["allowed_paths"] or []
     allowed_lines = "\n".join(f"- {path}" for path in allowed_paths) if allowed_paths else "- (not specified)"
     acceptance = contract["acceptance"] or "(not specified)"
+    references = contract.get("references") or []
+    reference_lines = "\n".join(references) if references else "- (none)"
     return "\n".join(
         [
             "# Execution Contract",
@@ -676,6 +1021,9 @@ def _render_plan_contract(contract: dict[str, Any]) -> str:
             "allowed_paths:",
             allowed_lines,
             "",
+            "references:",
+            reference_lines,
+            "",
             f"acceptance: {acceptance}",
             "",
         ]
@@ -683,7 +1031,7 @@ def _render_plan_contract(contract: dict[str, Any]) -> str:
 
 
 def _is_contract_path(path: str) -> bool:
-    return path == "PLAN.md"
+    return path == "PLAN.md" or path.startswith(".agent-refs/")
 
 
 def _matches_any(path: str, patterns: list[str] | tuple[str, ...]) -> bool:

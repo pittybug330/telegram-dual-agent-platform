@@ -1,10 +1,11 @@
+import os
 import tempfile
 import subprocess
 import threading
 import unittest
 from pathlib import Path
 
-from telegram_dual_agent.orchestrator import Orchestrator, _matches_any
+from telegram_dual_agent.orchestrator import Orchestrator, _is_contract_path, _matches_any
 from telegram_dual_agent.persistence import EventStore
 from tests.helpers import assert_language_instruction
 
@@ -97,6 +98,115 @@ class BlockingExecuteRuntime(FakeRuntime):
             self.release_execute.wait(timeout=2)
             return self.execute_output
         return super().codex_turn(prompt, ctx, mode)
+
+
+class FailingBlockedExecutionRuntime(FakeRuntime):
+    def __init__(self):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "AGREED"}, "text": "Initial agreed", "session_id": "c1"},
+                {"fields": {"status": "AGREED"}, "text": "Redirect agreed", "session_id": "c2"},
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "APPROVE"}, "text": "Initial approved", "session_id": "x1"},
+                {"fields": {"verdict": "APPROVE"}, "text": "Redirect approved", "session_id": "x2"},
+            ],
+        )
+        self.execute_started = threading.Event()
+        self.release_execute = threading.Event()
+
+    def codex_turn(self, prompt, ctx, mode):
+        if mode == "execute":
+            self.executed = True
+            self.execute_started.set()
+            self.release_execute.wait(timeout=2)
+            raise RuntimeError("execution was killed")
+        return super().codex_turn(prompt, ctx, mode)
+
+
+class AbortTriggeredExecutionRuntime(FakeRuntime):
+    def __init__(self):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "AGREED"}, "text": "Initial agreed", "session_id": "c1"},
+                {"fields": {"status": "AGREED"}, "text": "Redirect agreed", "session_id": "c2"},
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "APPROVE"}, "text": "Initial approved", "session_id": "x1"},
+                {"fields": {"verdict": "APPROVE"}, "text": "Redirect approved", "session_id": "x2"},
+            ],
+        )
+        self.execute_started = threading.Event()
+        self.abort_received = threading.Event()
+        self.execute_calls = 0
+
+    def codex_turn(self, prompt, ctx, mode):
+        if mode == "execute":
+            self.executed = True
+            self.execute_calls += 1
+            self.execute_started.set()
+            if self.abort_received.wait(timeout=2):
+                raise RuntimeError("execution was killed")
+            return self.execute_output
+        return super().codex_turn(prompt, ctx, mode)
+
+
+class RedirectingReviewRuntime(FakeRuntime):
+    def __init__(self, store, task_id_holder):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "PROPOSING"}, "text": "Initial plan", "session_id": "c1"},
+                {"fields": {"status": "AGREED"}, "text": "Redirected plan", "session_id": "c2"},
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "CHANGES_REQUESTED"}, "text": "Needs redirect", "session_id": "x1"},
+                {"fields": {"verdict": "APPROVE"}, "text": "Approved redirect", "session_id": "x2"},
+            ],
+        )
+        self.store = store
+        self.task_id_holder = task_id_holder
+        self.redirected = False
+
+    def codex_turn(self, prompt, ctx, mode):
+        result = super().codex_turn(prompt, ctx, mode)
+        if mode == "review" and not self.redirected:
+            self.redirected = True
+            self.store.append_event(
+                self.task_id_holder["task_id"],
+                actor="human",
+                event_type="redirect",
+                payload={"text": "Use the new architecture", "user_id": 42},
+            )
+        return result
+
+
+class EndlessRedirectRuntime(FakeRuntime):
+    def __init__(self, store, task_id_holder):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "PROPOSING"}, "text": f"Plan {index}", "session_id": f"c{index}"}
+                for index in range(8)
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "CHANGES_REQUESTED"}, "text": f"Review {index}", "session_id": f"x{index}"}
+                for index in range(8)
+            ],
+        )
+        self.store = store
+        self.task_id_holder = task_id_holder
+        self.redirects = 0
+
+    def codex_turn(self, prompt, ctx, mode):
+        result = super().codex_turn(prompt, ctx, mode)
+        if mode == "review":
+            self.redirects += 1
+            self.store.append_event(
+                self.task_id_holder["task_id"],
+                actor="human",
+                event_type="redirect",
+                payload={"text": f"Redirect {self.redirects}", "user_id": 42},
+            )
+        return result
 
 
 class AbortAfterReviewRuntime(FakeRuntime):
@@ -194,6 +304,7 @@ class FakeWorktreeManager:
     def __init__(self, worktree_path=None, changed_paths=None):
         self.prepared = []
         self.cleaned = []
+        self.reset_calls = []
         self.worktree_path = Path(worktree_path) if worktree_path is not None else None
         self.changed_paths = list(changed_paths or [])
 
@@ -220,6 +331,9 @@ class FakeWorktreeManager:
     def cleanup(self, *, repo_path, worktree_path, branch):
         self.cleaned.append((repo_path, worktree_path, branch))
 
+    def reset(self, worktree_path):
+        self.reset_calls.append(str(worktree_path))
+
 
 class FailingWorktreeManager:
     def prepare(self, *, repo_path, task_id):
@@ -232,6 +346,32 @@ class FakeProcessRegistry:
 
     def abort(self, task_id):
         self.aborted.append(task_id)
+
+
+class AbortTriggeredProcessRegistry(FakeProcessRegistry):
+    def __init__(self, runtime):
+        super().__init__()
+        self.runtime = runtime
+
+    def abort(self, task_id):
+        super().abort(task_id)
+        self.runtime.abort_received.set()
+
+
+class StatusWaitingResetWorktreeManager(FakeWorktreeManager):
+    def __init__(self, store, task_id_holder, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.store = store
+        self.task_id_holder = task_id_holder
+
+    def reset(self, worktree_path):
+        super().reset(worktree_path)
+        task_id = self.task_id_holder["task_id"]
+        deadline = threading.Event()
+        for _ in range(100):
+            if self.store.get_task(task_id)["status"] != "EXECUTING":
+                return
+            deadline.wait(timeout=0.01)
 
 
 class FakeTranscriptWriter:
@@ -335,6 +475,147 @@ class OrchestratorTests(unittest.TestCase):
         prompt = orchestrator._build_planning_prompt("Add README")
 
         assert_language_instruction(self, prompt)
+
+    def test_guidance_events_are_injected_into_next_codex_review_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Build it"})
+            store.append_event(
+                task_id,
+                actor="human",
+                event_type="guidance",
+                payload={"text": "Keep the public API stable"},
+            )
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED"}, "text": "Plan", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            orchestrator = Orchestrator(store, runtime, FakeMessenger())
+
+            orchestrator._run_discussion(task_id, "Build it", user_id=42)
+
+            review_prompt = [prompt for mode, prompt in runtime.prompts if mode == "review"][0]
+            self.assertIn("HUMAN GUIDANCE (follow these):", review_prompt)
+            self.assertIn("Keep the public API stable", review_prompt)
+
+    def test_ref_text_reaches_planning_execution_and_plan_contract_with_truncation_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Build it"})
+            long_ref = "reference-" + ("x" * 20000)
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            orchestrator.ref(task_id, long_ref, user_id=42)
+            planning_prompt = orchestrator._build_planning_prompt("Build it", task_id=task_id)
+            execution_prompt = orchestrator._build_execution_prompt(task_id)
+            plan_text = orchestrator._render_plan_contract_for_task(task_id)
+
+            for text in (planning_prompt, execution_prompt):
+                self.assertIn("REFERENCES (provided by the human; fetch URLs if you are able):", text)
+                self.assertIn("reference-", text)
+                self.assertIn("[truncated]", text)
+            self.assertIn("references:", plan_text)
+            self.assertIn("reference-", plan_text)
+            self.assertIn("[truncated]", plan_text)
+
+    def test_file_reference_embeds_text_excerpt_and_copies_to_agent_refs_without_scope_violation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            worktree_path = Path(tmp) / "worktree"
+            task_id = store.create_task(repo_path="/repo")
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Build it"})
+            store.append_event(
+                task_id,
+                actor="claude",
+                event_type="plan",
+                payload={
+                    "fields": {"status": "AGREED", "allowed_paths": ["src/**"], "acceptance": "Done"},
+                    "text": "Approved plan",
+                },
+            )
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            orchestrator.ref_file(
+                task_id,
+                file_name="../需求 說明.txt",
+                mime_type="text/plain",
+                size=13,
+                file_bytes="檔案內容".encode(),
+                caption="read this",
+                user_id=42,
+            )
+            references_prompt = orchestrator._references_block(task_id)
+            orchestrator._write_plan_contract(task_id, worktree_path)
+
+            self.assertIn("檔案內容", references_prompt)
+            self.assertTrue((worktree_path / ".agent-refs" / "需求說明.txt").exists())
+            self.assertTrue(_is_contract_path(".agent-refs/需求說明.txt"))
+            self.assertEqual(orchestrator._scope_violations(task_id, [".agent-refs/需求說明.txt"])[0], [])
+            self.assertIn(".agent-refs/需求說明.txt", (worktree_path / "PLAN.md").read_text())
+
+    def test_binary_file_reference_is_described_without_embedded_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            orchestrator.ref_file(
+                task_id,
+                file_name="image.bin",
+                mime_type="application/octet-stream",
+                size=3,
+                file_bytes=b"\xff\x00\x01",
+                caption="",
+                user_id=42,
+            )
+
+            block = orchestrator._references_block(task_id)
+            self.assertIn("file: image.bin (application/octet-stream, 3 bytes)", block)
+            self.assertIn("內容未內嵌", block)
+            self.assertNotIn("\xff", block)
+
+    def test_file_reference_rejects_oversize_and_too_many_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger)
+
+            orchestrator.ref_file(
+                task_id,
+                file_name="huge.txt",
+                mime_type="text/plain",
+                size=10 * 1024 * 1024 + 1,
+                file_bytes=b"",
+                caption="",
+                user_id=42,
+            )
+            for index in range(20):
+                orchestrator.ref_file(
+                    task_id,
+                    file_name=f"file{index}.txt",
+                    mime_type="text/plain",
+                    size=1,
+                    file_bytes=b"x",
+                    caption="",
+                    user_id=42,
+                )
+            orchestrator.ref_file(
+                task_id,
+                file_name="extra.txt",
+                mime_type="text/plain",
+                size=1,
+                file_bytes=b"x",
+                caption="",
+                user_id=42,
+            )
+
+            file_events = [event for event in store.list_events(task_id) if event["type"] == "reference"]
+            self.assertEqual(len(file_events), 20)
+            self.assertTrue(any("10MB" in message[1] for message in messenger.messages))
+            self.assertTrue(any("20" in message[1] for message in messenger.messages))
 
     def test_planning_prompt_lists_available_skills_when_catalog_exists(self):
         catalog = FakeSkillCatalog(prompt_list="- careful: Safety guardrails")
@@ -623,6 +904,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("allowed_paths:", messenger.approvals[0][2])
             self.assertIn("- nicoletravel/**", messenger.approvals[0][2])
             self.assertIn("acceptance: Travel blog exists", messenger.approvals[0][2])
+            self.assertIn("介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止", messenger.approvals[0][2])
 
     def test_approval_prepare_failure_marks_task_failed_and_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -696,7 +978,7 @@ class OrchestratorTests(unittest.TestCase):
             orchestrator.inject(task_id, "Add stronger tests", user_id=42)
 
             event = store.list_events(task_id)[0]
-            self.assertEqual(event["type"], "inject")
+            self.assertEqual(event["type"], "guidance")
             self.assertEqual(event["payload"]["text"], "Add stronger tests")
             self.assertIn("injected", messenger.messages[-1][1])
 
@@ -720,6 +1002,190 @@ class OrchestratorTests(unittest.TestCase):
 
             self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
             self.assertEqual(messenger.approvals[0][0], task_id)
+
+    def test_inject_during_reviewing_records_guidance_without_restarting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="REVIEWING")
+            runtime = FakeRuntime([], [])
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+
+            orchestrator.inject(task_id, "Use smaller functions", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "REVIEWING")
+            self.assertEqual(runtime.claude_prompts, [])
+            self.assertEqual(store.list_events(task_id)[0]["type"], "guidance")
+            self.assertIn("下一輪納入討論", messenger.messages[-1][1])
+
+    def test_inject_during_execution_suggests_revise_without_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="EXECUTING")
+            registry = FakeProcessRegistry()
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger, process_registry=registry)
+
+            orchestrator.inject(task_id, "Switch approach", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "EXECUTING")
+            self.assertEqual(registry.aborted, [])
+            self.assertEqual(store.list_events(task_id)[0]["type"], "guidance")
+            self.assertIn("/revise", messenger.messages[-1][1])
+
+    def test_terminal_tasks_reject_inject_ref_and_revise_without_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="DONE")
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger)
+
+            orchestrator.inject(task_id, "late guidance", user_id=42)
+            orchestrator.ref(task_id, "late reference", user_id=42)
+            orchestrator.revise(task_id, "late redirect", user_id=42)
+
+            self.assertEqual(store.list_events(task_id), [])
+            self.assertEqual(len([message for message in messenger.messages if "已結束" in message[1]]), 3)
+
+    def test_revise_during_reviewing_is_taken_over_at_round_boundary_and_resets_round_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id_holder = {}
+            runtime = RedirectingReviewRuntime(store, task_id_holder)
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+            task_id = store.create_task(repo_path="/repo")
+            task_id_holder["task_id"] = task_id
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Original task"})
+
+            orchestrator._run_discussion(task_id, "Original task", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
+            self.assertIn("HUMAN REDIRECT (supersedes previous direction):", runtime.claude_prompts[1])
+            self.assertIn("Use the new architecture", runtime.claude_prompts[1])
+            self.assertEqual(store.get_task(task_id)["rounds"], 1)
+            self.assertTrue(any("第 1 次改向" in message[1] for message in messenger.messages))
+
+    def test_revise_during_awaiting_approval_replans_and_stale_nonce_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {"fields": {"status": "AGREED"}, "text": "Initial agreed", "session_id": "c1"},
+                    {"fields": {"status": "AGREED"}, "text": "Redirect agreed", "session_id": "c2"},
+                ],
+                codex_outputs=[
+                    {"fields": {"verdict": "APPROVE"}, "text": "Initial approved", "session_id": "x1"},
+                    {"fields": {"verdict": "APPROVE"}, "text": "Redirect approved", "session_id": "x2"},
+                ],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            stale_nonce = messenger.approvals[0][1]
+
+            orchestrator.revise(task_id, "Use a different structure", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
+            self.assertIn("HUMAN REDIRECT (supersedes previous direction):", runtime.claude_prompts[1])
+            self.assertFalse(orchestrator.approve(task_id, nonce=stale_nonce, user_id=42))
+            self.assertFalse(runtime.executed)
+
+    def test_revise_during_execution_aborts_resets_replans_and_old_execution_does_not_fail_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FailingBlockedExecutionRuntime()
+            messenger = FakeMessenger()
+            registry = FakeProcessRegistry()
+            worktrees = FakeWorktreeManager(worktree_path=Path(tmp) / "worktree")
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=worktrees,
+                process_registry=registry,
+            )
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            nonce = messenger.approvals[0][1]
+            result = {}
+            thread = threading.Thread(
+                target=lambda: result.setdefault("approved", orchestrator.approve(task_id, nonce=nonce, user_id=42))
+            )
+            thread.start()
+            self.assertTrue(runtime.execute_started.wait(timeout=1))
+
+            orchestrator.revise(task_id, "Start over with a safer plan", user_id=42)
+            runtime.release_execute.set()
+            thread.join(timeout=1)
+
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(result["approved"])
+            self.assertEqual(registry.aborted, [task_id])
+            self.assertEqual(worktrees.reset_calls, [str(Path(tmp) / "worktree")])
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
+            self.assertFalse(any("FAILED" in message[1] for message in messenger.messages))
+
+    def test_revise_claims_executing_before_abort_so_approve_thread_cannot_fail_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = AbortTriggeredExecutionRuntime()
+            messenger = FakeMessenger()
+            registry = AbortTriggeredProcessRegistry(runtime)
+            task_id_holder = {}
+            worktrees = StatusWaitingResetWorktreeManager(
+                store,
+                task_id_holder,
+                worktree_path=Path(tmp) / "worktree",
+            )
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=worktrees,
+                process_registry=registry,
+            )
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            task_id_holder["task_id"] = task_id
+            nonce = messenger.approvals[0][1]
+            result = {}
+
+            thread = threading.Thread(
+                target=lambda: result.setdefault("approved", orchestrator.approve(task_id, nonce=nonce, user_id=42))
+            )
+            thread.start()
+            self.assertTrue(runtime.execute_started.wait(timeout=1))
+
+            orchestrator.revise(task_id, "Start over with a safer plan", user_id=42)
+            thread.join(timeout=1)
+
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(result["approved"])
+            self.assertEqual(registry.aborted, [task_id])
+            self.assertEqual(runtime.execute_calls, 1)
+            self.assertEqual(len(runtime.claude_prompts), 2)
+            self.assertEqual(runtime.modes.count("review"), 2)
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
+            self.assertFalse(any("FAILED" in message[1] for message in messenger.messages))
+            self.assertEqual([event["type"] for event in store.list_events(task_id)].count("error"), 0)
+
+    def test_redirect_more_than_three_times_escalates_to_human(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id_holder = {}
+            runtime = EndlessRedirectRuntime(store, task_id_holder)
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger, max_rounds=6)
+            task_id = store.create_task(repo_path="/repo")
+            task_id_holder["task_id"] = task_id
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Build it"})
+
+            orchestrator._run_discussion(task_id, "Build it", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
+            self.assertTrue(any("改向" in message[1] for message in messenger.messages))
 
     def test_transcript_writer_receives_orchestrator_events(self):
         with tempfile.TemporaryDirectory() as tmp:

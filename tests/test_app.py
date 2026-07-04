@@ -29,6 +29,15 @@ class FakeOrchestrator:
     def inject(self, task_id, text, *, user_id):
         self.calls.append(("inject", task_id, text, user_id))
 
+    def ref(self, task_id, text, *, user_id):
+        self.calls.append(("ref", task_id, text, user_id))
+
+    def revise(self, task_id, text, *, user_id):
+        self.calls.append(("revise", task_id, text, user_id))
+
+    def ref_file(self, task_id, *, file_name, mime_type, size, file_bytes, caption, user_id):
+        self.calls.append(("ref_file", task_id, file_name, mime_type, size, file_bytes, caption, user_id))
+
     def abort_latest(self, *, user_id):
         self.calls.append(("abort_latest", user_id))
 
@@ -75,21 +84,46 @@ class BotAppTests(unittest.TestCase):
             app.handle_command(type("Command", (), {"name": "approve", "task_id": "task-1", "nonce": "nonce", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "approve", "arg": "task-2 nonce-2", "task_id": None, "nonce": None, "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "inject", "task_id": None, "arg": "more tests", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "ref", "task_id": None, "arg": "https://example.test/spec", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "revise", "task_id": None, "arg": "change direction", "user_id": 42})())
+            app.handle_command(
+                type(
+                    "Command",
+                    (),
+                    {
+                        "name": "ref_file",
+                        "task_id": None,
+                        "arg": "caption",
+                        "user_id": 42,
+                        "file_name": "notes.txt",
+                        "mime_type": "text/plain",
+                        "file_size": 5,
+                        "file_bytes": b"hello",
+                    },
+                )()
+            )
             app.handle_command(type("Command", (), {"name": "abort", "arg": "", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "cleanup", "arg": "task-1", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "status", "arg": "", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "summary", "arg": "", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "inject", "task_id": "task-1", "arg": "", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "ref", "task_id": None, "arg": "", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "revise", "task_id": None, "arg": "", "user_id": 42})())
 
             self.assertEqual(orchestrator.calls[0], ("task", "/repo", "build", 42))
             self.assertEqual(orchestrator.calls[1], ("approve", "task-1", "nonce", 42))
             self.assertEqual(orchestrator.calls[2], ("approve", "task-2", "nonce-2", 42))
             self.assertEqual(orchestrator.calls[3], ("inject", None, "more tests", 42))
-            self.assertEqual(orchestrator.calls[4], ("abort_latest", 42))
-            self.assertEqual(orchestrator.calls[5], ("cleanup", "task-1"))
+            self.assertEqual(orchestrator.calls[4], ("ref", None, "https://example.test/spec", 42))
+            self.assertEqual(orchestrator.calls[5], ("revise", None, "change direction", 42))
+            self.assertEqual(orchestrator.calls[6], ("ref_file", None, "notes.txt", "text/plain", 5, b"hello", "caption", 42))
+            self.assertEqual(orchestrator.calls[7], ("abort_latest", 42))
+            self.assertEqual(orchestrator.calls[8], ("cleanup", "task-1"))
             self.assertIn("status", messenger.messages)
             self.assertIn("summary", messenger.messages)
             self.assertIn("Reply with /inject <text> to add guidance.", messenger.messages)
+            self.assertIn("Usage: /ref <網址或文字>", messenger.messages)
+            self.assertIn("Usage: /revise <說明>", messenger.messages)
 
     def test_task_command_is_submitted_to_background_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,6 +145,10 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(len(runner.submitted), 1)
             runner.submitted[0]()
             self.assertEqual(orchestrator.calls, [("task", "/repo", "build", 42)])
+            self.assertIn(
+                "Task task-1 created\n介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止",
+                messenger.messages,
+            )
 
     def test_approve_and_inject_commands_are_submitted_to_background_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,13 +166,15 @@ class BotAppTests(unittest.TestCase):
 
             app.handle_command(type("Command", (), {"name": "approve", "task_id": "task-1", "nonce": "nonce", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "inject", "task_id": "task-1", "arg": "more tests", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "ref", "task_id": None, "arg": "docs", "user_id": 42})())
+            app.handle_command(type("Command", (), {"name": "revise", "task_id": None, "arg": "new plan", "user_id": 42})())
             app.handle_command(type("Command", (), {"name": "abort", "arg": "", "user_id": 42})())
 
             self.assertEqual(orchestrator.calls, [("abort_latest", 42)])
-            self.assertEqual(len(runner.submitted), 2)
+            self.assertEqual(len(runner.submitted), 4)
 
-            runner.submitted[0]()
-            runner.submitted[1]()
+            for submitted in runner.submitted:
+                submitted()
 
             self.assertEqual(
                 orchestrator.calls,
@@ -142,6 +182,8 @@ class BotAppTests(unittest.TestCase):
                     ("abort_latest", 42),
                     ("approve", "task-1", "nonce", 42),
                     ("inject", "task-1", "more tests", 42),
+                    ("ref", None, "docs", 42),
+                    ("revise", None, "new plan", 42),
                 ],
             )
 

@@ -39,6 +39,11 @@ class WorktreeManager:
         repo = Path(repo_path)
         self._git(repo, "branch", "-D", branch)
 
+    def reset(self, worktree_path: str | Path) -> None:
+        path = Path(worktree_path)
+        self._git(path, "reset", "--hard")
+        self._git(path, "clean", "-fd")
+
     def _is_dirty(self, repo: Path) -> bool:
         result = self._git(repo, "status", "--porcelain", capture=True)
         return bool(result.strip())

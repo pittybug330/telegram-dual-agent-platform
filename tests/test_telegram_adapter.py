@@ -1,6 +1,6 @@
 import unittest
 
-from telegram_dual_agent.telegram_adapter import TelegramAdapter
+from telegram_dual_agent.telegram_adapter import TelegramAdapter, TelegramHttpTransport
 
 
 class FakeTelegramTransport:
@@ -104,6 +104,55 @@ class TelegramAdapterTests(unittest.TestCase):
         self.assertEqual(callback.task_id, "task-1")
         self.assertEqual(callback.nonce, "nonce-1")
 
+    def test_parses_ref_revise_and_document_uploads_for_owner(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        ref = adapter.parse_update({"message": {"from": {"id": 42}, "text": "/ref https://example.test/spec"}})
+        revise = adapter.parse_update({"message": {"from": {"id": 42}, "text": "/revise go another way"}})
+        document = adapter.parse_update(
+            {
+                "message": {
+                    "from": {"id": 42},
+                    "caption": "read this",
+                    "document": {
+                        "file_id": "file-1",
+                        "file_name": "../需求.txt",
+                        "file_size": 12,
+                        "mime_type": "text/plain",
+                    },
+                }
+            }
+        )
+
+        self.assertEqual((ref.name, ref.arg), ("ref", "https://example.test/spec"))
+        self.assertEqual((revise.name, revise.arg), ("revise", "go another way"))
+        self.assertEqual(document.name, "ref_file")
+        self.assertEqual(document.arg, "read this")
+        self.assertEqual(document.file_id, "file-1")
+        self.assertEqual(document.file_name, "../需求.txt")
+        self.assertEqual(document.file_size, 12)
+        self.assertEqual(document.mime_type, "text/plain")
+
+    def test_photo_message_is_rejected_with_instruction(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        photo = adapter.parse_update({"message": {"from": {"id": 42}, "photo": [{"file_id": "p1"}]}})
+
+        self.assertEqual(photo.name, "unsupported_photo")
+        self.assertIn("檔案(document)", photo.arg)
+
     def test_parses_addressed_group_commands_without_bot_suffix(self):
         adapter = TelegramAdapter(
             claude_token="claude-token",
@@ -118,6 +167,27 @@ class TelegramAdapterTests(unittest.TestCase):
 
         self.assertEqual((task.name, task.arg), ("task", "build X"))
         self.assertEqual((bare_task.name, bare_task.arg), ("task", "build X"))
+
+    def test_http_transport_get_file_uses_get_file_then_download_without_leaking_token_in_errors(self):
+        transport = TelegramHttpTransport()
+        opened = []
+
+        def fake_urlopen(url, timeout=30):
+            opened.append(url)
+            if "getFile" in url:
+                return type("Response", (), {"read": lambda self: b'{"ok": true, "result": {"file_path": "docs/a.txt"}}'})()
+            return type("Response", (), {"read": lambda self: b"hello"})()
+
+        original = __import__("urllib.request").request.urlopen
+        try:
+            __import__("urllib.request").request.urlopen = fake_urlopen
+            content = transport.get_file(token="123456:SECRET_TOKEN_VALUE", file_id="file-1")
+        finally:
+            __import__("urllib.request").request.urlopen = original
+
+        self.assertEqual(content, b"hello")
+        self.assertIn("getFile", opened[0])
+        self.assertIn("/file/bot123456:SECRET_TOKEN_VALUE/docs/a.txt", opened[1])
 
 
 if __name__ == "__main__":

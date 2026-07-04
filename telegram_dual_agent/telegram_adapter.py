@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import dataclasses
 import json
 import sys
 import threading
@@ -20,6 +21,11 @@ class TelegramCommand:
     nonce: str | None = None
     user_id: int | None = None
     callback_query_id: str | None = None
+    file_id: str | None = None
+    file_name: str | None = None
+    file_size: int | None = None
+    mime_type: str | None = None
+    file_bytes: bytes | None = None
 
 
 class TelegramPollingConflict(RuntimeError):
@@ -62,6 +68,29 @@ class TelegramHttpTransport:
         data = urllib.parse.urlencode(payload).encode()
         url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
         _read_ok_response(url, data=data)
+
+    def get_file(self, *, token: str, file_id: str) -> bytes:
+        params = urllib.parse.urlencode({"file_id": file_id})
+        url = f"https://api.telegram.org/bot{token}/getFile?{params}"
+        try:
+            raw = urllib.request.urlopen(url, timeout=30).read()
+        except urllib.error.HTTPError as exc:
+            raise TelegramTransientError(f"Telegram getFile HTTP error {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise TelegramTransientError(f"Telegram getFile network error: {exc.reason}") from exc
+        payload = json.loads(raw.decode())
+        if not payload.get("ok"):
+            raise RuntimeError(f"Telegram getFile failed: {payload}")
+        file_path = str(payload.get("result", {}).get("file_path", ""))
+        if not file_path:
+            raise RuntimeError("Telegram getFile failed: missing file_path")
+        file_url = f"https://api.telegram.org/file/bot{token}/{urllib.parse.quote(file_path)}"
+        try:
+            return urllib.request.urlopen(file_url, timeout=30).read()
+        except urllib.error.HTTPError as exc:
+            raise TelegramTransientError(f"Telegram file download HTTP error {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise TelegramTransientError(f"Telegram file download network error: {exc.reason}") from exc
 
 
 class TelegramAdapter:
@@ -112,6 +141,19 @@ class TelegramAdapter:
                 return None
             if not self._chat_allowed(message.get("chat", {})):
                 return None
+            document = message.get("document")
+            if isinstance(document, dict):
+                return TelegramCommand(
+                    name="ref_file",
+                    arg=str(message.get("caption", "") or ""),
+                    user_id=user_id,
+                    file_id=str(document.get("file_id", "") or ""),
+                    file_name=str(document.get("file_name", "") or "reference"),
+                    file_size=int(document.get("file_size", 0) or 0),
+                    mime_type=str(document.get("mime_type", "") or "application/octet-stream"),
+                )
+            if message.get("photo"):
+                return TelegramCommand(name="unsupported_photo", arg="請以檔案(document)方式傳送", user_id=user_id)
             return self._parse_text_command(message.get("text", ""), user_id=user_id)
 
         callback = update.get("callback_query")
@@ -162,6 +204,10 @@ def _chunks(text: str, size: int):
         return
     for index in range(0, len(text), size):
         yield text[index : index + size]
+
+
+def _with_file_bytes(command: TelegramCommand, file_bytes: bytes) -> TelegramCommand:
+    return dataclasses.replace(command, file_bytes=file_bytes)
 
 
 class TelegramPoller:
@@ -220,6 +266,17 @@ class TelegramPoller:
                             )
                         except Exception as exc:
                             print(f"Telegram answerCallbackQuery failed: {exc}", file=sys.stderr)
+                    if command.name == "ref_file" and command.file_id:
+                        try:
+                            command = _with_file_bytes(
+                                command,
+                                self.adapter.transport.get_file(token=token, file_id=command.file_id),
+                            )
+                        except Exception as exc:
+                            safe_error = redact_secrets(str(exc))
+                            print(f"Telegram file download failed: {safe_error}", file=sys.stderr)
+                            self.adapter.post_system_message(f"檔案下載失敗:{safe_error}")
+                            continue
                     try:
                         self.app.handle_command(command)
                     except Exception as exc:

@@ -44,6 +44,30 @@ class BotApp:
                 self.messenger.post_system_message("Reply with /inject <text> to add guidance.")
             else:
                 self._submit(lambda: self.orchestrator.inject(getattr(command, "task_id", None), command.arg, user_id=user_id))
+        elif name == "ref":
+            if not command.arg.strip():
+                self.messenger.post_system_message("Usage: /ref <網址或文字>")
+            else:
+                self._submit(lambda: self.orchestrator.ref(getattr(command, "task_id", None), command.arg, user_id=user_id))
+        elif name == "ref_file":
+            self._submit(
+                lambda: self.orchestrator.ref_file(
+                    getattr(command, "task_id", None),
+                    file_name=getattr(command, "file_name", "") or "reference",
+                    mime_type=getattr(command, "mime_type", "") or "application/octet-stream",
+                    size=int(getattr(command, "file_size", 0) or 0),
+                    file_bytes=getattr(command, "file_bytes", b"") or b"",
+                    caption=getattr(command, "arg", ""),
+                    user_id=user_id,
+                )
+            )
+        elif name == "unsupported_photo":
+            self.messenger.post_system_message(command.arg)
+        elif name == "revise":
+            if not command.arg.strip():
+                self.messenger.post_system_message("Usage: /revise <說明>")
+            else:
+                self._submit(lambda: self.orchestrator.revise(getattr(command, "task_id", None), command.arg, user_id=user_id))
         elif name == "abort":
             self._run_safely(lambda: self.orchestrator.abort_latest(user_id=user_id))
         elif name == "cleanup":
@@ -70,7 +94,9 @@ class BotApp:
         except RuntimeError as exc:
             self.messenger.post_system_message(str(exc))
             return
-        self.messenger.post_system_message(f"Task {task_id} created")
+        self.messenger.post_system_message(
+            f"Task {task_id} created\n介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止"
+        )
 
     def _approval_parts(self, command) -> tuple[str | None, str | None]:
         task_id = getattr(command, "task_id", None)

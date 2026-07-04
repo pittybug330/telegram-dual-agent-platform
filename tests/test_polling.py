@@ -32,6 +32,15 @@ class FakeTransport:
     def answer_callback_query(self, *, token, callback_query_id, text=None):
         self.sent.append(f"answered:{token}:{callback_query_id}:{text}")
 
+    def get_file(self, *, token, file_id):
+        self.sent.append(f"downloaded:{token}:{file_id}")
+        return b"file contents"
+
+
+class FailingFileTransport(FakeTransport):
+    def get_file(self, *, token, file_id):
+        raise TelegramTransientError("download failed for redacted URL")
+
 
 class TimeoutTransport(FakeTransport):
     def __init__(self):
@@ -116,6 +125,77 @@ class TelegramPollingTests(unittest.TestCase):
 
             self.assertEqual([command.name for command in app.commands], ["status"])
             self.assertEqual(store.get_meta("telegram_offset"), "12")
+
+    def test_poll_once_downloads_document_before_dispatching_ref_file(self):
+        updates = [
+            {
+                "update_id": 10,
+                "message": {
+                    "from": {"id": 42},
+                    "caption": "notes",
+                    "document": {
+                        "file_id": "file-1",
+                        "file_name": "notes.txt",
+                        "file_size": 13,
+                        "mime_type": "text/plain",
+                    },
+                },
+            }
+        ]
+        transport = FakeTransport(updates)
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
+
+            self.assertEqual(len(app.commands), 1)
+            self.assertEqual(app.commands[0].name, "ref_file")
+            self.assertEqual(app.commands[0].file_bytes, b"file contents")
+            self.assertIn("downloaded:claude-token:file-1", transport.sent)
+
+    def test_poll_once_reports_file_download_failure_without_dispatching(self):
+        updates = [
+            {
+                "update_id": 10,
+                "message": {
+                    "from": {"id": 42},
+                    "document": {
+                        "file_id": "file-1",
+                        "file_name": "notes.txt",
+                        "file_size": 13,
+                        "mime_type": "text/plain",
+                    },
+                },
+            }
+        ]
+        transport = FailingFileTransport(updates)
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=transport,
+        )
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            poller = TelegramPoller(adapter=adapter, app=app, store=store, token="claude-token")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                poller.poll_once()
+
+            self.assertEqual(app.commands, [])
+            self.assertTrue(any("下載失敗" in text for text in transport.sent))
 
     def test_polls_both_bot_tokens_with_separate_offsets_and_answers_callbacks(self):
         updates = {

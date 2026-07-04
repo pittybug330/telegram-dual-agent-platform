@@ -99,10 +99,18 @@ scripts/uninstall-launch-agent
 - `/approve` approves the latest pending approval for your user.
 - `/approve <task_id> <nonce>` approves a specific task; inline approval callbacks send the same decision.
 - `/reject <task_id> <nonce>` rejects a specific task; inline rejection callbacks send the same decision.
-- `/inject <text>` records human guidance.
+- `/inject <text>` records human guidance for any non-terminal task; it takes effect at the next round boundary.
+- `/ref <url-or-text>` adds human-provided reference material to the latest non-terminal task.
+- `/revise <text>` redirects the latest non-terminal task. During execution this aborts the running process and replans from the new direction.
 - Tapping `Inject` prompts you to reply with `/inject <text>`.
 - `/abort` kills registered child process groups for the latest task.
 - `/cleanup <task_id>` removes the task worktree and branch.
+
+## Human-in-the-Loop Intervention
+
+Use `/inject` for guidance the agents should consider next, `/ref` for URLs or pasted reference text, and `/revise` when the task direction should change. Guidance and references are injected into future planning, review, confirmation, and execution prompts at round boundaries. `/revise` in `REVIEWING` waits for the current turn boundary; `/revise` in `AWAITING_APPROVAL` replans immediately; `/revise` in `EXECUTING` aborts the running process, resets the task worktree, and discards partial execution changes before replanning.
+
+File uploads become references when sent as Telegram documents. Supported paths are: private message to CodexReviewerBot, group message or reply containing a document that the command bot can see, or group use after disabling BotFather privacy for the command bot. Text-like files are embedded as excerpts in prompts; binary files are saved and copied into `.agent-refs/` for the execution agent to read; photo messages are not supported, so send images as files if needed. Image content itself is not interpreted by the platform.
 
 ## Safety Notes
 
