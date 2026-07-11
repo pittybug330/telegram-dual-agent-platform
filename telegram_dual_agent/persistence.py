@@ -150,15 +150,15 @@ class EventStore:
             events.append(event)
         return events
 
-    def create_approval(self, *, task_id: str, user_id: int) -> str:
+    def create_approval(self, *, task_id: str, user_id: int, contract_hash: str) -> str:
         nonce = secrets.token_urlsafe(18)
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO approvals(task_id, nonce, user_id, decision, ts)
-                VALUES (?, ?, ?, NULL, ?)
+                INSERT OR REPLACE INTO approvals(task_id, nonce, user_id, contract_hash, decision, ts)
+                VALUES (?, ?, ?, ?, NULL, ?)
                 """,
-                (task_id, nonce, user_id, _now()),
+                (task_id, nonce, user_id, contract_hash, _now()),
             )
         return nonce
 
@@ -279,6 +279,7 @@ class EventStore:
                     task_id TEXT PRIMARY KEY,
                     nonce TEXT NOT NULL,
                     user_id INTEGER NOT NULL,
+                    contract_hash TEXT,
                     decision TEXT,
                     ts TEXT NOT NULL,
                     FOREIGN KEY(task_id) REFERENCES tasks(task_id)
@@ -299,6 +300,9 @@ class EventStore:
                 CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
                 """
             )
+            approval_columns = {row[1] for row in conn.execute("PRAGMA table_info(approvals)")}
+            if "contract_hash" not in approval_columns:
+                conn.execute("ALTER TABLE approvals ADD COLUMN contract_hash TEXT")
 
 
 def _now() -> str:

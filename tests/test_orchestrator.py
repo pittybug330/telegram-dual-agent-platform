@@ -1,6 +1,8 @@
+import hashlib
+import json
 import os
-import tempfile
 import subprocess
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -543,8 +545,51 @@ class OrchestratorTests(unittest.TestCase):
             orchestrator._run_discussion(task_id, "Build it", user_id=42)
 
             review_prompt = [prompt for mode, prompt in runtime.prompts if mode == "review"][0]
+            self.assertIn("ORIGINAL USER TASK (immutable, verify the plan satisfies THIS):", review_prompt)
+            self.assertIn("Build it", review_prompt)
             self.assertIn("HUMAN GUIDANCE (follow these):", review_prompt)
             self.assertIn("Keep the public API stable", review_prompt)
+
+    def test_convergence_appends_versioned_hashed_contract_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["src/**"],
+                            "acceptance": "Tests pass",
+                            "skills": ["careful"],
+                        },
+                        "text": "Implement the agreed plan",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            orchestrator = Orchestrator(store, runtime, FakeMessenger(), skill_catalog=FakeSkillCatalog())
+
+            task_id = orchestrator.start_task("/repo", "Preserve this original task", user_id=42)
+
+            contracts = [event["payload"] for event in store.list_events(task_id) if event["type"] == "contract"]
+            self.assertEqual(len(contracts), 1)
+            self.assertEqual(contracts[0]["version"], 1)
+            self.assertRegex(contracts[0]["hash"], r"^[0-9a-f]{12}$")
+            self.assertEqual(contracts[0]["original_task"], "Preserve this original task")
+            self.assertEqual(contracts[0]["plan_text"], "Implement the agreed plan")
+            self.assertEqual(contracts[0]["allowed_paths"], ["src/**"])
+            self.assertEqual(contracts[0]["acceptance"], "Tests pass")
+            self.assertEqual(contracts[0]["skills"], ["careful"])
+            hash_content = {key: value for key, value in contracts[0].items() if key not in {"version", "hash"}}
+            expected_hash = hashlib.sha256(
+                json.dumps(hash_content, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:12]
+            rebuilt = orchestrator._build_contract(task_id)
+            self.assertEqual(contracts[0]["hash"], expected_hash)
+            self.assertEqual(rebuilt["version"], 2)
+            self.assertEqual(rebuilt["hash"], contracts[0]["hash"])
+            self.assertEqual(store.get_approval(task_id)["contract_hash"], contracts[0]["hash"])
 
     def test_ref_text_reaches_planning_execution_and_plan_contract_with_truncation_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -619,12 +664,13 @@ class OrchestratorTests(unittest.TestCase):
                 user_id=42,
             )
             references_prompt = orchestrator._references_block(task_id)
-            orchestrator._write_plan_contract(task_id, worktree_path)
+            contract = orchestrator._build_contract(task_id)
+            orchestrator._write_plan_contract(task_id, worktree_path, contract)
 
             self.assertIn("檔案內容", references_prompt)
             self.assertTrue((worktree_path / ".agent-refs" / "需求說明.txt").exists())
             self.assertTrue(_is_contract_path(".agent-refs/需求說明.txt"))
-            self.assertEqual(orchestrator._scope_violations(task_id, [".agent-refs/需求說明.txt"])[0], [])
+            self.assertEqual(orchestrator._scope_violations(contract, [".agent-refs/需求說明.txt"])[0], [])
             self.assertIn(".agent-refs/需求說明.txt", (worktree_path / "PLAN.md").read_text())
 
     def test_binary_file_reference_is_described_without_embedded_content(self):
@@ -948,6 +994,8 @@ class OrchestratorTests(unittest.TestCase):
 
             orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
 
+            contract = [event["payload"] for event in store.list_events(task_id) if event["type"] == "contract"][0]
+            self.assertIn(f"contract: v1 #{contract['hash']}", runtime.plan_text)
             self.assertIn("goal: Create nicoletravel", runtime.plan_text)
             self.assertIn("allowed_paths:", runtime.plan_text)
             self.assertIn("- nicoletravel/**", runtime.plan_text)
@@ -976,10 +1024,85 @@ class OrchestratorTests(unittest.TestCase):
 
             Orchestrator(store, runtime, messenger).start_task("/repo", "Create nicoletravel", user_id=42)
 
+            self.assertIn("契約 v1 #", messenger.approvals[0][2])
+            self.assertIn("原始任務: Create nicoletravel", messenger.approvals[0][2])
             self.assertIn("allowed_paths:", messenger.approvals[0][2])
             self.assertIn("- nicoletravel/**", messenger.approvals[0][2])
             self.assertIn("acceptance: Travel blog exists", messenger.approvals[0][2])
             self.assertIn("介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止", messenger.approvals[0][2])
+
+    def test_approval_uses_frozen_contract_after_late_claude_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = PlanReadingRuntime(
+                claude_outputs=[
+                    {
+                        "fields": {
+                            "status": "AGREED",
+                            "allowed_paths": ["frozen/**"],
+                            "acceptance": "Frozen file exists",
+                        },
+                        "text": "Approved frozen plan",
+                        "session_id": "c1",
+                    }
+                ],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=FakeWorktreeManager(
+                    worktree_path=Path(tmp) / "worktree",
+                    changed_paths=["frozen/result.txt"],
+                ),
+            )
+            task_id = orchestrator.start_task("/repo", "Build frozen result", user_id=42)
+            contracts = [event["payload"] for event in store.list_events(task_id) if event["type"] == "contract"]
+            self.assertEqual(len(contracts), 1)
+            contract = contracts[0]
+            store.append_event(
+                task_id,
+                actor="claude",
+                event_type="revise",
+                payload={
+                    "fields": {"allowed_paths": ["late/**"], "acceptance": "Late result exists"},
+                    "text": "Late unapproved plan",
+                },
+            )
+
+            result = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(result)
+            self.assertIn(f"contract: v{contract['version']} #{contract['hash']}", runtime.plan_text)
+            self.assertIn("- frozen/**", runtime.plan_text)
+            self.assertNotIn("- late/**", runtime.plan_text)
+            self.assertEqual(store.get_task(task_id)["status"], "DONE")
+
+    def test_contract_hash_mismatch_escalates_without_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED"}, "text": "Agreed", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger)
+            task_id = orchestrator.start_task("/repo", "Build it", user_id=42)
+            nonce = messenger.approvals[0][1]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE approvals SET contract_hash = ? WHERE task_id = ?",
+                    ("deadbeef1234", task_id),
+                )
+
+            result = orchestrator.approve(task_id, nonce=nonce, user_id=42)
+
+            self.assertFalse(result)
+            self.assertFalse(runtime.executed)
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
+            self.assertTrue(any("核可契約遺失/不符,需重新收斂" in message for _, message in messenger.messages))
 
     def test_approval_prepare_failure_marks_task_failed_and_reports(self):
         with tempfile.TemporaryDirectory() as tmp:

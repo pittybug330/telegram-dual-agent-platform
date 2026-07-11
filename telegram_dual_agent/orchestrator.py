@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path, PurePosixPath
 import shutil
 import threading
@@ -106,6 +108,24 @@ class Orchestrator:
 
     def approve(self, task_id: str, *, nonce: str, user_id: int) -> bool:
         with self._discussion_lock(task_id):
+            if not self.store.verify_approval(task_id, nonce, user_id):
+                self._append_event(
+                    task_id,
+                    actor="system",
+                    event_type="reject",
+                    payload={"reason": "approval_already_processed", "user_id": user_id},
+                )
+                self.messenger.post_system_message(f"Task {task_id} approval already processed.")
+                return False
+            approval = self.store.get_approval(task_id)
+            contract = self._bound_contract(task_id, approval.get("contract_hash"))
+            if contract is None:
+                self._escalate_to_human(
+                    task_id,
+                    user_id=user_id,
+                    message="核可契約遺失/不符,需重新收斂",
+                )
+                return False
             if not self.store.record_approval(task_id=task_id, nonce=nonce, user_id=user_id, decision="approve"):
                 self._append_event(
                     task_id,
@@ -141,7 +161,7 @@ class Orchestrator:
                     self.messenger.post_system_message(
                         "Target repo is dirty; executing from an isolated worktree based on HEAD."
                     )
-                self._write_plan_contract(task_id, worktree.worktree_path)
+                self._write_plan_contract(task_id, worktree.worktree_path, contract)
                 if hasattr(self.runtime, "for_repo"):
                     execution_runtime = self.runtime.for_repo(worktree.worktree_path)
             if self._is_aborted(task_id):
@@ -185,7 +205,7 @@ class Orchestrator:
                     f"Task {task_id} FAILED: execution verdict was {execution_verdict or 'missing'}."
                 )
                 return False
-            violations, scope_reason = self._scope_violations(task_id, changed_paths)
+            violations, scope_reason = self._scope_violations(contract, changed_paths)
             if violations:
                 if not self.store.compare_and_set_task_status(
                     task_id,
@@ -200,7 +220,7 @@ class Orchestrator:
                     event_type="scope_violation",
                     payload={
                         "violations": violations,
-                        "allowed_paths": self._plan_contract(task_id)["allowed_paths"],
+                        "allowed_paths": contract["allowed_paths"],
                         "reason": scope_reason,
                     },
                 )
@@ -534,7 +554,16 @@ class Orchestrator:
                     self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_count} 次改向)")
                     restart = True
                     break
-                codex_result = self.runtime.codex_turn(self._with_skill_block(task_id, last_prompt), self._context(task_id), mode="review")
+                review_prompt = (
+                    "ORIGINAL USER TASK (immutable, verify the plan satisfies THIS):\n"
+                    f"{self._original_task_text(task_id) or '(missing)'}\n\n"
+                    f"{last_prompt}"
+                )
+                codex_result = self.runtime.codex_turn(
+                    self._with_skill_block(task_id, review_prompt),
+                    self._context(task_id),
+                    mode="review",
+                )
                 if self._is_aborted(task_id):
                     return
                 self._record_agent_turn(task_id, "codex", "review", codex_result)
@@ -599,19 +628,23 @@ class Orchestrator:
     def _await_approval(self, task_id: str, *, user_id: int) -> None:
         if self._is_aborted(task_id):
             return
-        nonce = self.store.create_approval(task_id=task_id, user_id=user_id)
+        contract = self._build_contract(task_id)
+        self._append_event(task_id, actor="system", event_type="contract", payload=contract)
+        nonce = self.store.create_approval(task_id=task_id, user_id=user_id, contract_hash=contract["hash"])
         if not self.store.compare_and_set_task_status(
             task_id,
             from_statuses=DISCUSSION_STATUSES,
             to_status="AWAITING_APPROVAL",
         ):
             return
-        self.messenger.post_approval_request(task_id, nonce, self._approval_summary(task_id))
+        self.messenger.post_approval_request(task_id, nonce, self._approval_summary(task_id, contract))
 
     def _escalate_to_human(self, task_id: str, *, user_id: int, message: str) -> None:
         if self._is_aborted(task_id):
             return
-        nonce = self.store.create_approval(task_id=task_id, user_id=user_id)
+        contract = self._build_contract(task_id)
+        self._append_event(task_id, actor="system", event_type="contract", payload=contract)
+        nonce = self.store.create_approval(task_id=task_id, user_id=user_id, contract_hash=contract["hash"])
         if not self.store.compare_and_set_task_status(
             task_id,
             from_statuses=DISCUSSION_STATUSES,
@@ -619,7 +652,7 @@ class Orchestrator:
         ):
             return
         self.messenger.post_system_message(message)
-        self.messenger.post_approval_request(task_id, nonce, f"{message}\n\n{self._approval_summary(task_id)}")
+        self.messenger.post_approval_request(task_id, nonce, f"{message}\n\n{self._approval_summary(task_id, contract)}")
 
     def summary(self, task_id: str) -> str:
         events = self.store.list_events(task_id)
@@ -630,12 +663,13 @@ class Orchestrator:
             lines.append(f"- {event['actor']}: {text[:240]}")
         return "\n".join(lines)
 
-    def _approval_summary(self, task_id: str) -> str:
-        contract = self._plan_contract(task_id)
+    def _approval_summary(self, task_id: str, contract: dict[str, Any]) -> str:
         allowed_paths = contract["allowed_paths"]
         allowed_text = "\n".join(f"- {path}" for path in allowed_paths) if allowed_paths else "- (not specified)"
         acceptance = contract["acceptance"] or "(not specified)"
         return (
+            f"契約 v{contract['version']} #{contract['hash']}\n"
+            f"原始任務: {contract['original_task'][:200]}\n\n"
             f"{self.summary(task_id)}\n\n"
             "Execution contract:\n"
             "allowed_paths:\n"
@@ -791,7 +825,7 @@ class Orchestrator:
         return f"ORIGINAL USER TASK:\n{original_task or '(missing)'}\n\n"
 
     def _original_task_text(self, task_id: str) -> str:
-        return _last_event_text(self.store.list_events(task_id), actor="human", event_type="plan")
+        return _first_event_text(self.store.list_events(task_id), actor="human", event_type="plan")
 
     def _redirected_task_text(self, task_id: str) -> str:
         redirects = [
@@ -806,8 +840,12 @@ class Orchestrator:
             f"{redirect_text}"
         )
 
-    def _write_plan_contract(self, task_id: str, worktree_path: str | Path) -> None:
-        contract = self._plan_contract(task_id)
+    def _write_plan_contract(
+        self,
+        task_id: str,
+        worktree_path: str | Path,
+        contract: dict[str, Any],
+    ) -> None:
         plan_path = Path(worktree_path) / "PLAN.md"
         plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(_render_plan_contract(contract), encoding="utf-8")
@@ -823,7 +861,7 @@ class Orchestrator:
             },
         )
 
-    def _plan_contract(self, task_id: str) -> dict[str, Any]:
+    def _build_contract(self, task_id: str) -> dict[str, Any]:
         events = self.store.list_events(task_id)
         allowed_paths: list[str] = []
         acceptance = ""
@@ -840,19 +878,42 @@ class Orchestrator:
                 acceptance = fields["acceptance"]
             if allowed_paths and acceptance:
                 break
-        return {
-            "goal": _last_event_text(events, actor="human", event_type="plan"),
-            "approved_plan": _last_event_text(events, actor="claude"),
+        skills: list[str] = []
+        for event in reversed(events):
+            if event["actor"] != "system" or event["type"] != "skill_selection":
+                continue
+            selected = _normalize_string_list(event["payload"].get("selected_skills"))
+            if selected:
+                skills = selected
+                break
+        contract = {
+            "version": sum(1 for event in events if event["type"] == "contract") + 1,
+            "original_task": _first_event_text(events, actor="human", event_type="plan"),
+            "plan_text": _last_event_text(events, actor="claude"),
             "allowed_paths": allowed_paths,
             "acceptance": acceptance,
             "references": self._plan_reference_lines(task_id),
+            "skills": skills,
         }
+        contract["hash"] = _contract_hash(contract)
+        return contract
+
+    def _bound_contract(self, task_id: str, contract_hash: Any) -> dict[str, Any] | None:
+        if not isinstance(contract_hash, str) or not contract_hash:
+            return None
+        for event in reversed(self.store.list_events(task_id)):
+            if event["type"] != "contract":
+                continue
+            contract = event["payload"]
+            if contract.get("hash") == contract_hash and _contract_hash(contract) == contract_hash:
+                return contract
+        return None
 
     def _render_plan_contract_for_task(self, task_id: str) -> str:
-        return _render_plan_contract(self._plan_contract(task_id))
+        return _render_plan_contract(self._build_contract(task_id))
 
-    def _scope_violations(self, task_id: str, changed_paths: list[str]) -> tuple[list[str], str]:
-        allowed_paths = self._plan_contract(task_id)["allowed_paths"]
+    def _scope_violations(self, contract: dict[str, Any], changed_paths: list[str]) -> tuple[list[str], str]:
+        allowed_paths = contract["allowed_paths"]
         if not allowed_paths:
             violations = [path for path in changed_paths if not _is_contract_path(path)]
             return violations, "plan did not declare allowed_paths"
@@ -1036,6 +1097,24 @@ def _last_event_text(events: list[dict[str, Any]], *, actor: str, event_type: st
     return ""
 
 
+def _first_event_text(events: list[dict[str, Any]], *, actor: str, event_type: str | None = None) -> str:
+    for event in events:
+        if event["actor"] != actor:
+            continue
+        if event_type is not None and event["type"] != event_type:
+            continue
+        text = event["payload"].get("text")
+        if isinstance(text, str):
+            return text
+    return ""
+
+
+def _contract_hash(contract: dict[str, Any]) -> str:
+    content = {key: value for key, value in contract.items() if key not in {"version", "hash"}}
+    canonical = json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
 def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -1088,11 +1167,12 @@ def _render_plan_contract(contract: dict[str, Any]) -> str:
     return "\n".join(
         [
             "# Execution Contract",
+            f"contract: v{contract['version']} #{contract['hash']}",
             "",
-            f"goal: {contract['goal'] or '(missing)'}",
+            f"goal: {contract['original_task'] or '(missing)'}",
             "",
             "approved_plan:",
-            contract["approved_plan"] or "(missing)",
+            contract["plan_text"] or "(missing)",
             "",
             "allowed_paths:",
             allowed_lines,
