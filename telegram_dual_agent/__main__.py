@@ -57,6 +57,7 @@ def main() -> int:
             claude_bin=config.claude_bin,
             codex_bin=config.codex_bin,
             claude_model=config.claude_model,
+            claude_effort=config.claude_effort,
             codex_model=config.codex_model,
             codex_reasoning_effort=config.codex_reasoning_effort,
         )

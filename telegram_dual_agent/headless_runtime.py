@@ -91,6 +91,7 @@ class HeadlessAgentRuntime:
         claude_bin: str = "claude",
         codex_bin: str = "codex",
         claude_model: str = "",
+        claude_effort: str = "",
         codex_model: str = "",
         codex_reasoning_effort: str = "",
     ):
@@ -99,6 +100,7 @@ class HeadlessAgentRuntime:
         self.claude_bin = claude_bin
         self.codex_bin = codex_bin
         self.claude_model = claude_model
+        self.claude_effort = claude_effort
         self.codex_model = codex_model
         self.codex_reasoning_effort = codex_reasoning_effort
 
@@ -116,6 +118,8 @@ class HeadlessAgentRuntime:
         ]
         if self.claude_model:
             argv.extend(["--model", self.claude_model])
+        if self.claude_effort:
+            argv.extend(["--effort", self.claude_effort])
         session_id = ctx.get("claude_session_id")
         if session_id:
             argv.extend(["--resume", str(session_id)])
@@ -158,6 +162,7 @@ class HeadlessAgentRuntime:
             claude_bin=self.claude_bin,
             codex_bin=self.codex_bin,
             claude_model=self.claude_model,
+            claude_effort=self.claude_effort,
             codex_model=self.codex_model,
             codex_reasoning_effort=self.codex_reasoning_effort,
         )

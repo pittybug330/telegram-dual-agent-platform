@@ -30,6 +30,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.max_skill_bytes, 6144)
         self.assertEqual(config.agent_turn_timeout, 600)
         self.assertEqual(config.claude_model, "")
+        self.assertEqual(config.claude_effort, "")
         self.assertEqual(config.codex_model, "")
         self.assertEqual(config.codex_reasoning_effort, "")
 
@@ -42,12 +43,14 @@ class ConfigTests(unittest.TestCase):
                 "TELEGRAM_CHAT_ID": "100",
                 "TARGET_REPO_PATH": "/repo",
                 "CLAUDE_MODEL": "sonnet",
+                "CLAUDE_EFFORT": "max",
                 "CODEX_MODEL": "gpt-5.4",
                 "CODEX_REASONING_EFFORT": "high",
             }
         )
 
         self.assertEqual(config.claude_model, "sonnet")
+        self.assertEqual(config.claude_effort, "max")
         self.assertEqual(config.codex_model, "gpt-5.4")
         self.assertEqual(config.codex_reasoning_effort, "high")
 

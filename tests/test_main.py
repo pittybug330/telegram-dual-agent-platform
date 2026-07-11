@@ -152,6 +152,7 @@ class MainTests(unittest.TestCase):
                 "EVENT_DB_PATH": str(db_path),
                 "SKILLS_ENABLED": "off",
                 "CLAUDE_MODEL": "sonnet",
+                "CLAUDE_EFFORT": "max",
                 "CODEX_MODEL": "gpt-5.4",
                 "CODEX_REASONING_EFFORT": "high",
             }
@@ -171,6 +172,7 @@ class MainTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertEqual(captured["claude_model"], "sonnet")
+            self.assertEqual(captured["claude_effort"], "max")
             self.assertEqual(captured["codex_model"], "gpt-5.4")
             self.assertEqual(captured["codex_reasoning_effort"], "high")
 

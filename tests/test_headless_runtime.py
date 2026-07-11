@@ -122,6 +122,25 @@ class HeadlessRuntimeTests(unittest.TestCase):
         default.claude_turn("Plan this", {})
         self.assertNotIn("--model", default_runner.calls[0][0])
 
+    def test_claude_turn_uses_configured_effort_and_omits_flag_by_default(self):
+        configured_runner = FakeRunner()
+        configured = HeadlessAgentRuntime(
+            runner=configured_runner,
+            repo_path="/repo",
+            claude_effort="high",
+        )
+
+        configured.claude_turn("Plan this", {})
+
+        configured_argv = configured_runner.calls[0][0]
+        effort_index = configured_argv.index("--effort")
+        self.assertEqual(configured_argv[effort_index + 1], "high")
+
+        default_runner = FakeRunner()
+        default = HeadlessAgentRuntime(runner=default_runner, repo_path="/repo")
+        default.claude_turn("Plan this", {})
+        self.assertNotIn("--effort", default_runner.calls[0][0])
+
     def test_codex_turn_uses_configured_model(self):
         runner = FakeRunner()
         runtime = HeadlessAgentRuntime(
@@ -191,6 +210,7 @@ class HeadlessRuntimeTests(unittest.TestCase):
         runtime = HeadlessAgentRuntime(
             repo_path="/repo",
             claude_model="opus",
+            claude_effort="max",
             codex_model="gpt-5.4",
             codex_reasoning_effort="xhigh",
         )
@@ -199,6 +219,7 @@ class HeadlessRuntimeTests(unittest.TestCase):
 
         self.assertEqual(child.repo_path, "/worktree")
         self.assertEqual(child.claude_model, "opus")
+        self.assertEqual(child.claude_effort, "max")
         self.assertEqual(child.codex_model, "gpt-5.4")
         self.assertEqual(child.codex_reasoning_effort, "xhigh")
 

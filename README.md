@@ -31,6 +31,7 @@ export CLAUDE_BIN="/custom/path/to/claude"
 export CODEX_BIN="/custom/path/to/codex"
 # Optional platform-only model settings; leave empty to use each CLI default:
 export CLAUDE_MODEL=""
+export CLAUDE_EFFORT=""
 export CODEX_MODEL=""
 export CODEX_REASONING_EFFORT=""
 # Optional skill selection/injection:
@@ -42,7 +43,7 @@ export MAX_SKILLS="3"
 export MAX_SKILL_BYTES="6144"
 ```
 
-`CLAUDE_MODEL`, `CODEX_MODEL`, and `CODEX_REASONING_EFFORT` are optional and only affect commands launched by this platform. When left empty, each CLI uses its own default. `CODEX_REASONING_EFFORT` is passed to Codex as `model_reasoning_effort`.
+`CLAUDE_MODEL`, `CLAUDE_EFFORT`, `CODEX_MODEL`, and `CODEX_REASONING_EFFORT` are optional and only affect commands launched by this platform. When left empty, each CLI uses its own default. `CLAUDE_EFFORT` accepts `low`, `medium`, `high`, or `max` and is passed to Claude as `--effort`; `CODEX_REASONING_EFFORT` is passed to Codex as `model_reasoning_effort`.
 
 Both bot tokens are polled because Telegram callback queries are delivered to the bot that sent the inline keyboard. To avoid duplicate group messages, the poller only accepts text commands from ClaudeBot and callback queries from CodexBot. CodexBot also accepts private-chat text commands from the owner for quick `/approve` or `/reject` actions.
 

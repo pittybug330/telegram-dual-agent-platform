@@ -29,6 +29,7 @@ class AppConfig:
     claude_bin: str = "claude"
     codex_bin: str = "codex"
     claude_model: str = ""
+    claude_effort: str = ""
     codex_model: str = ""
     codex_reasoning_effort: str = ""
     max_rounds: int = 6
@@ -57,6 +58,7 @@ class AppConfig:
             claude_bin=str(source.get("CLAUDE_BIN") or "claude"),
             codex_bin=str(source.get("CODEX_BIN") or "codex"),
             claude_model=str(source.get("CLAUDE_MODEL") or ""),
+            claude_effort=str(source.get("CLAUDE_EFFORT") or ""),
             codex_model=str(source.get("CODEX_MODEL") or ""),
             codex_reasoning_effort=str(source.get("CODEX_REASONING_EFFORT") or ""),
             max_rounds=int(source.get("MAX_ROUNDS", "6")),
