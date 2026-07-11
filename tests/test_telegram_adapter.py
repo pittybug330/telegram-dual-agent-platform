@@ -168,6 +168,84 @@ class TelegramAdapterTests(unittest.TestCase):
         self.assertEqual((task.name, task.arg), ("task", "build X"))
         self.assertEqual((bare_task.name, bare_task.arg), ("task", "build X"))
 
+    def test_parses_addressed_task_with_newline_separated_argument(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        task = adapter.parse_update(
+            {"message": {"from": {"id": 42}, "text": "/task@ClaudePlannerBot\n幫我建立一個網站"}}
+        )
+
+        self.assertEqual((task.name, task.arg), ("task", "幫我建立一個網站"))
+
+    def test_parses_addressed_task_preserving_multiline_argument(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        task = adapter.parse_update(
+            {
+                "message": {
+                    "from": {"id": 42},
+                    "text": "/task@ClaudePlannerBot 第一行\n第二行\n第三行",
+                }
+            }
+        )
+
+        self.assertEqual(task.arg, "第一行\n第二行\n第三行")
+
+    def test_parses_addressed_task_with_space_separated_argument(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        task = adapter.parse_update(
+            {"message": {"from": {"id": 42}, "text": "/task@ClaudePlannerBot 幫我建立一個網站"}}
+        )
+
+        self.assertEqual((task.name, task.arg), ("task", "幫我建立一個網站"))
+
+    def test_parses_command_without_argument(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        status = adapter.parse_update({"message": {"from": {"id": 42}, "text": "/status"}})
+
+        self.assertEqual((status.name, status.arg), ("status", ""))
+
+    def test_parses_addressed_task_with_tab_separated_argument(self):
+        adapter = TelegramAdapter(
+            claude_token="claude-token",
+            codex_token="codex-token",
+            owner_user_id=42,
+            chat_id=100,
+            transport=FakeTelegramTransport(),
+        )
+
+        task = adapter.parse_update(
+            {"message": {"from": {"id": 42}, "text": "/task@ClaudePlannerBot\t幫我做事"}}
+        )
+
+        self.assertEqual((task.name, task.arg), ("task", "幫我做事"))
+
     def test_http_transport_get_file_uses_get_file_then_download_without_leaking_token_in_errors(self):
         transport = TelegramHttpTransport()
         opened = []

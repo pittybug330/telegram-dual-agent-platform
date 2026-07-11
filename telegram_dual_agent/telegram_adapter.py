@@ -181,9 +181,11 @@ class TelegramAdapter:
     def _parse_text_command(self, text: str, *, user_id: int) -> TelegramCommand | None:
         if not text.startswith("/"):
             return None
-        command, _, arg = text[1:].partition(" ")
+        parts = text[1:].split(None, 1)
+        command = parts[0] if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
         command = command.split("@", 1)[0]
-        return TelegramCommand(name=command, arg=arg.strip(), user_id=user_id)
+        return TelegramCommand(name=command, arg=arg, user_id=user_id)
 
     def _send_chunked(self, *, token: str, text: str) -> None:
         for chunk in _chunks(redact_secrets(text), 4096):
