@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 import subprocess
 
 
 SECRET_PATTERNS = [
-    re.compile(r"(sk-[A-Za-z0-9_-]{8,})"),
+    re.compile(r"(\bsk-[A-Za-z0-9_-]{8,})"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
     re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE),
@@ -49,6 +50,26 @@ def redact_secrets(text: str) -> str:
         else:
             redacted = pattern.sub("[REDACTED]", redacted)
     return redacted
+
+
+def build_delivery_report(
+    *,
+    repo_path: str | Path,
+    branch: str,
+    commit_hash: str,
+    worktree_path: str | Path,
+    verification: str,
+) -> str:
+    return "\n".join(
+        [
+            "交付",
+            f"branch: {branch}",
+            f"commit: {commit_hash}",
+            f"worktree: {worktree_path}",
+            f"merge: cd {shlex.quote(str(repo_path))} && git merge {shlex.quote(branch)}",
+            f"驗收摘要: {redact_secrets(verification[:500])}",
+        ]
+    )
 
 
 class GitReporter:

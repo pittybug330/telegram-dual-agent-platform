@@ -7,6 +7,36 @@ from telegram_dual_agent.worktree import WorktreeManager
 
 
 class WorktreeTests(unittest.TestCase):
+    def test_commit_all_stages_everything_and_returns_commit_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            (repo / "result.txt").write_text("done\n")
+
+            manager = WorktreeManager()
+            self.assertTrue(hasattr(manager, "commit_all"), "WorktreeManager.commit_all is required")
+            commit_hash = manager.commit_all(repo, "task abc: build result")
+
+            self.assertEqual(commit_hash, self._git(repo, "rev-parse", "HEAD").strip())
+            self.assertEqual(self._git(repo, "show", "--format=%s", "--no-patch").strip(), "task abc: build result")
+            self.assertEqual(self._git(repo, "status", "--porcelain"), "")
+
+    def test_commit_all_returns_empty_string_when_there_are_no_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            (repo / "base.txt").write_text("base\n")
+            manager = WorktreeManager()
+            self.assertTrue(hasattr(manager, "commit_all"), "WorktreeManager.commit_all is required")
+            first_hash = manager.commit_all(repo, "initial")
+
+            result = manager.commit_all(repo, "nothing new")
+
+            self.assertEqual(result, "")
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD").strip(), first_hash)
+
     def test_dirty_repo_gets_isolated_worktree_without_touching_original(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -27,7 +57,7 @@ class WorktreeTests(unittest.TestCase):
             self.assertEqual((repo / "app.py").read_text(), "print('dirty')\n")
             self.assertEqual((result.worktree_path / "app.py").read_text(), "print('base')\n")
 
-    def test_cleanup_removes_worktree_and_branch_from_main_repo(self):
+    def test_cleanup_removes_worktree_but_preserves_branch_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -43,8 +73,17 @@ class WorktreeTests(unittest.TestCase):
             manager.cleanup(repo_path=repo, worktree_path=result.worktree_path, branch=result.branch)
 
             branches = self._git(repo, "branch", "--list", result.branch)
-            self.assertEqual(branches.strip(), "")
+            self.assertNotEqual(branches.strip(), "")
             self.assertFalse(result.worktree_path.exists())
+
+            manager.cleanup(
+                repo_path=repo,
+                worktree_path=result.worktree_path,
+                branch=result.branch,
+                delete_branch=True,
+            )
+
+            self.assertEqual(self._git(repo, "branch", "--list", result.branch).strip(), "")
 
     def test_prepare_succeeds_for_fresh_git_init_without_head(self):
         with tempfile.TemporaryDirectory() as tmp:

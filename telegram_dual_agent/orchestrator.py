@@ -10,7 +10,7 @@ from typing import Any
 from .agent_output import _normalize_string_list
 from .persistence import ACTIVE_TASK_STATUSES
 from .prompting import LANGUAGE_INSTRUCTION
-from .reporting import git_changed_paths
+from .reporting import build_delivery_report, git_changed_paths
 
 
 SCOPE_EXCEPTION_GLOBS = (
@@ -167,7 +167,11 @@ class Orchestrator:
             if self._is_aborted(task_id):
                 return False
 
-            result = execution_runtime.codex_turn(self._build_execution_prompt(task_id), self._context(task_id), mode="execute")
+            result = execution_runtime.codex_turn(
+                self._build_execution_prompt(task_id, contract),
+                self._context(task_id),
+                mode="execute",
+            )
             if self._is_aborted(task_id):
                 return False
             self._append_event(
@@ -239,6 +243,78 @@ class Orchestrator:
                 self._clear_discussion_lock(task_id)
                 self.messenger.post_system_message(f"Task {task_id} FAILED: no file changes were produced.")
                 return False
+            if self._is_aborted(task_id):
+                return False
+            if self.worktree_manager is not None and report_repo_path is not None:
+                task = self.store.get_task(task_id)
+                original_task = str(contract.get("original_task") or "")
+                commit_hash = self.worktree_manager.commit_all(
+                    report_repo_path,
+                    f"task {task_id}: {original_task[:50]}",
+                )
+                if not commit_hash:
+                    raise RuntimeError("no changes were available to commit")
+                branch = str(task.get("branch") or "")
+                self._append_event(
+                    task_id,
+                    actor="system",
+                    event_type="commit",
+                    payload={"hash": commit_hash, "branch": branch},
+                )
+                if self._is_aborted(task_id):
+                    return False
+                verify_result = execution_runtime.codex_turn(
+                    self._build_verification_prompt(contract),
+                    self._context(task_id),
+                    mode="verify",
+                )
+                if self._is_aborted(task_id):
+                    return False
+                verifier_changes = git_changed_paths(Path(report_repo_path))
+                if verifier_changes:
+                    self.worktree_manager.reset(report_repo_path)
+                    summary = "驗收者修改了檔案: " + ", ".join(verifier_changes[:20])
+                    if not self.store.compare_and_set_task_status(
+                        task_id,
+                        from_statuses={"EXECUTING"},
+                        to_status="FAILED",
+                    ):
+                        return False
+                    self._clear_discussion_lock(task_id)
+                    self.messenger.post_system_message(f"Task {task_id} 驗收未通過:{summary}")
+                    return False
+                verify_fields = verify_result.get("fields")
+                verify_verdict = verify_fields.get("verdict") if isinstance(verify_fields, dict) else None
+                verify_text = str(verify_result.get("text") or "")
+                if verify_verdict != "APPROVE":
+                    if not self.store.compare_and_set_task_status(
+                        task_id,
+                        from_statuses={"EXECUTING"},
+                        to_status="FAILED",
+                    ):
+                        return False
+                    self._clear_discussion_lock(task_id)
+                    self.messenger.post_system_message(
+                        f"Task {task_id} 驗收未通過:{verify_text[:500]}"
+                    )
+                    return False
+                self._append_event(
+                    task_id,
+                    actor="codex",
+                    event_type="verify",
+                    payload={"verdict": verify_verdict, "text": verify_text[:4000]},
+                    session_id=verify_result.get("session_id"),
+                )
+                delivery = build_delivery_report(
+                    repo_path=task["repo_path"],
+                    branch=branch,
+                    commit_hash=commit_hash,
+                    worktree_path=report_repo_path,
+                    verification=verify_text,
+                )
+                self.messenger.post_agent_message("codex", delivery)
+                if self._is_aborted(task_id):
+                    return False
             if not self.store.compare_and_set_task_status(task_id, from_statuses={"EXECUTING"}, to_status="DONE"):
                 return False
             self._clear_discussion_lock(task_id)
@@ -482,6 +558,7 @@ class Orchestrator:
                 repo_path=task["repo_path"],
                 worktree_path=task["worktree_path"],
                 branch=task["branch"],
+                delete_branch=confirm,
             )
         self._append_event(task_id, actor="system", event_type="report", payload={"cleanup": True})
         self.messenger.post_system_message(f"Task {task_id} cleanup complete")
@@ -794,10 +871,13 @@ class Orchestrator:
             f"{skills}"
         )
 
-    def _build_execution_prompt(self, task_id: str) -> str:
+    def _build_execution_prompt(
+        self,
+        task_id: str,
+        contract: dict[str, Any] | None = None,
+    ) -> str:
+        contract = contract or self._build_contract(task_id)
         events = self.store.list_events(task_id)
-        human_plan = _last_event_text(events, actor="human", event_type="plan")
-        claude_plan = _last_event_text(events, actor="claude")
         codex_review = _last_event_text(events, actor="codex", event_type="review")
         prompt = (
             "Execute the approved plan in workspace-write mode. "
@@ -812,11 +892,18 @@ class Orchestrator:
             "If you cannot make the changes, return CHANGES_REQUESTED and explain why. "
             "Report changed files, tests, and remaining risks.\n\n"
             f"Task id: {task_id}\n\n"
-            f"ORIGINAL USER TASK:\n{human_plan or '(missing)'}\n\n"
-            f"APPROVED CLAUDE PLAN:\n{claude_plan or '(missing)'}\n\n"
+            f"ORIGINAL USER TASK:\n{contract.get('original_task') or '(missing)'}\n\n"
+            f"APPROVED CLAUDE PLAN:\n{contract.get('plan_text') or '(missing)'}\n\n"
             f"CODEX REVIEW / APPROVAL:\n{codex_review or '(missing)'}"
         )
         return self._with_skill_block(task_id, prompt)
+
+    def _build_verification_prompt(self, contract: dict[str, Any]) -> str:
+        return (
+            "Verify the committed result against the frozen contract.\n\n"
+            f"GOAL:\n{contract.get('original_task') or '(missing)'}\n\n"
+            f"ACCEPTANCE:\n{contract.get('acceptance') or '(missing)'}"
+        )
 
     def _original_task_block(self, task_id: str | None) -> str:
         if task_id is None:

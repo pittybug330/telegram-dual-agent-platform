@@ -39,6 +39,15 @@ CODEX_EXECUTOR_PROMPT = (
     "If rg is unavailable, use grep, find, or ls."
 )
 
+CODEX_VERIFIER_PROMPT = (
+    "You are an independent verifier, unrelated to the executor. Read PLAN.md in this repository and run the actual "
+    "commands needed to verify acceptance, including tests, builds, and file existence checks. "
+    f"{LANGUAGE_INSTRUCTION}"
+    "For every command, report the command, exit code, and shortened key output. You must not modify any files. "
+    "Return APPROVE only when every acceptance item passes. If any item fails or cannot be verified, return "
+    "CHANGES_REQUESTED and explain why."
+)
+
 
 class HeadlessAgentRuntime:
     def __init__(
@@ -74,8 +83,13 @@ class HeadlessAgentRuntime:
         return {"fields": parsed.fields, "text": parsed.text, "session_id": parsed.session_id}
 
     def codex_turn(self, prompt: str, ctx: dict, mode: str) -> dict:
-        sandbox = "workspace-write" if mode == "execute" else "read-only"
-        role_prompt = CODEX_EXECUTOR_PROMPT if mode == "execute" else CODEX_REVIEWER_PROMPT
+        sandbox = "workspace-write" if mode in {"execute", "verify"} else "read-only"
+        if mode == "execute":
+            role_prompt = CODEX_EXECUTOR_PROMPT
+        elif mode == "verify":
+            role_prompt = CODEX_VERIFIER_PROMPT
+        else:
+            role_prompt = CODEX_REVIEWER_PROMPT
         full_prompt = f"{role_prompt}\n\n{prompt}"
         argv = [
             self.codex_bin,

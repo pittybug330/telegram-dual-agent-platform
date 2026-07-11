@@ -9,17 +9,23 @@ from pathlib import Path
 
 from telegram_dual_agent.orchestrator import Orchestrator, _is_contract_path, _matches_any
 from telegram_dual_agent.persistence import EventStore
+from telegram_dual_agent.worktree import WorktreeManager
 from tests.helpers import assert_language_instruction
 
 
 class FakeRuntime:
-    def __init__(self, claude_outputs, codex_outputs, execute_output=None):
+    def __init__(self, claude_outputs, codex_outputs, execute_output=None, verify_output=None):
         self.claude_outputs = list(claude_outputs)
         self.codex_outputs = list(codex_outputs)
         self.execute_output = execute_output or {
             "text": "changed files: app.py",
             "fields": {"verdict": "APPROVE", "report": "done"},
             "session_id": "codex-exec",
+        }
+        self.verify_output = verify_output or {
+            "text": "acceptance passed",
+            "fields": {"verdict": "APPROVE"},
+            "session_id": "codex-verify",
         }
         self.modes = []
         self.prompts = []
@@ -39,6 +45,8 @@ class FakeRuntime:
         if mode == "execute":
             self.executed = True
             return self.execute_output
+        if mode == "verify":
+            return self.verify_output
         return self.codex_outputs.pop(0)
 
     def for_repo(self, repo_path):
@@ -150,6 +158,50 @@ class AbortTriggeredExecutionRuntime(FakeRuntime):
             if self.abort_received.wait(timeout=2):
                 raise RuntimeError("execution was killed")
             return self.execute_output
+        return super().codex_turn(prompt, ctx, mode)
+
+
+class GitWritingRuntime(FakeRuntime):
+    def __init__(self, *, verify_output=None, dirty_during_verify=False):
+        super().__init__(
+            claude_outputs=[
+                {
+                    "fields": {
+                        "status": "AGREED",
+                        "allowed_paths": ["src/**"],
+                        "acceptance": "result file exists and tests pass",
+                    },
+                    "text": "Create src/result.txt and run tests",
+                    "session_id": "claude-plan",
+                }
+            ],
+            codex_outputs=[
+                {"fields": {"verdict": "APPROVE"}, "text": "Plan approved", "session_id": "codex-review"}
+            ],
+            verify_output=verify_output,
+        )
+        self.dirty_during_verify = dirty_during_verify
+
+    def codex_turn(self, prompt, ctx, mode):
+        if mode == "execute":
+            result_path = self.repo_path / "src" / "result.txt"
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text("done\n")
+        elif mode == "verify" and self.dirty_during_verify:
+            (self.repo_path / "verifier.tmp").write_text("verifier changed this\n")
+        return super().codex_turn(prompt, ctx, mode)
+
+
+class BlockingVerifyRuntime(GitWritingRuntime):
+    def __init__(self):
+        super().__init__()
+        self.verify_started = threading.Event()
+        self.release_verify = threading.Event()
+
+    def codex_turn(self, prompt, ctx, mode):
+        if mode == "verify":
+            self.verify_started.set()
+            self.release_verify.wait(timeout=2)
         return super().codex_turn(prompt, ctx, mode)
 
 
@@ -338,6 +390,7 @@ class FakeWorktreeManager:
         self.prepared = []
         self.cleaned = []
         self.reset_calls = []
+        self.commit_calls = []
         self.worktree_path = Path(worktree_path) if worktree_path is not None else None
         self.changed_paths = list(changed_paths or [])
 
@@ -361,11 +414,41 @@ class FakeWorktreeManager:
             },
         )()
 
-    def cleanup(self, *, repo_path, worktree_path, branch):
-        self.cleaned.append((repo_path, worktree_path, branch))
+    def commit_all(self, worktree_path, message):
+        self.commit_calls.append((str(worktree_path), message))
+        path = Path(worktree_path)
+        subprocess.run(["git", "add", "-A"], cwd=path, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(
+            [
+                "git", "-c", "user.name=telegram-dual-agent",
+                "-c", "user.email=telegram-dual-agent@example.invalid",
+                "commit", "-m", message,
+            ],
+            cwd=path,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=path, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout.strip()
+
+    def cleanup(self, *, repo_path, worktree_path, branch, delete_branch=False):
+        self.cleaned.append((repo_path, worktree_path, branch, delete_branch))
 
     def reset(self, worktree_path):
         self.reset_calls.append(str(worktree_path))
+
+
+class RecordingWorktreeManager(WorktreeManager):
+    def __init__(self):
+        super().__init__()
+        self.reset_calls = []
+
+    def reset(self, worktree_path):
+        self.reset_calls.append(str(worktree_path))
+        super().reset(worktree_path)
 
 
 class FailingWorktreeManager:
@@ -1078,6 +1161,10 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn(f"contract: v{contract['version']} #{contract['hash']}", runtime.plan_text)
             self.assertIn("- frozen/**", runtime.plan_text)
             self.assertNotIn("- late/**", runtime.plan_text)
+            execute_prompt = next(prompt for mode, prompt in runtime.prompts if mode == "execute")
+            self.assertIn("ORIGINAL USER TASK:\nBuild frozen result", execute_prompt)
+            self.assertIn("APPROVED CLAUDE PLAN:\nApproved frozen plan", execute_prompt)
+            self.assertNotIn("Late unapproved plan", execute_prompt)
             self.assertEqual(store.get_task(task_id)["status"], "DONE")
 
     def test_contract_hash_mismatch_escalates_without_execution(self):
@@ -1150,7 +1237,7 @@ class OrchestratorTests(unittest.TestCase):
 
             orchestrator.cleanup(task_id)
 
-            self.assertEqual(worktrees.cleaned, [("/repo", "/worktree", "codex/task-1")])
+            self.assertEqual(worktrees.cleaned, [("/repo", "/worktree", "codex/task-1", False)])
 
     def test_cleanup_preserves_dirty_worktree_until_confirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1174,7 +1261,7 @@ class OrchestratorTests(unittest.TestCase):
 
             orchestrator.cleanup(task_id, confirm=True)
 
-            self.assertEqual(worktrees.cleaned, [("/repo", str(worktree_path), "codex/task-1")])
+            self.assertEqual(worktrees.cleaned, [("/repo", str(worktree_path), "codex/task-1", True)])
 
     def test_cleanup_rejects_active_task(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2191,6 +2278,200 @@ class OrchestratorTests(unittest.TestCase):
             self.assertFalse(first.is_alive())
             self.assertFalse(second.is_alive())
             self.assertFalse(runtime.overlapped)
+
+
+class BatchCOrchestratorTests(unittest.TestCase):
+    def test_success_commits_branch_then_records_verify_before_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = GitWritingRuntime()
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=WorktreeManager(),
+            )
+            original_task = "Create a committed result that is independently verified"
+            task_id = orchestrator.start_task(str(repo), original_task, user_id=42)
+
+            approved = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertTrue(approved)
+            task = store.get_task(task_id)
+            self.assertEqual(task["status"], "DONE")
+            events = store.list_events(task_id)
+            commit_events = [event for event in events if event["type"] == "commit"]
+            verify_events = [event for event in events if event["type"] == "verify"]
+            self.assertEqual(len(commit_events), 1, "successful execution must record one commit event")
+            self.assertEqual(len(verify_events), 1, "successful execution must record one verify event")
+            commit_event = commit_events[0]
+            verify_event = verify_events[0]
+            commit_hash = commit_event["payload"]["hash"]
+            self.assertEqual(commit_event["payload"]["branch"], task["branch"])
+            self.assertEqual(self._git(repo, "rev-parse", task["branch"]).strip(), commit_hash)
+            self.assertEqual(
+                self._git(repo, "show", "-s", "--format=%s", commit_hash).strip(),
+                f"task {task_id}: {original_task[:50]}",
+            )
+            self.assertLess(events.index(commit_event), events.index(verify_event))
+            self.assertEqual(verify_event["payload"]["verdict"], "APPROVE")
+            verify_prompt = next(prompt for mode, prompt in runtime.prompts if mode == "verify")
+            self.assertIn("result file exists and tests pass", verify_prompt)
+            self.assertIn(original_task, verify_prompt)
+
+    def test_verifier_changes_requested_fails_but_preserves_commit_and_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = GitWritingRuntime(
+                verify_output={
+                    "text": "pytest failed with exit code 1",
+                    "fields": {"verdict": "CHANGES_REQUESTED"},
+                    "session_id": "codex-verify",
+                }
+            )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger, worktree_manager=WorktreeManager())
+            task_id = orchestrator.start_task(str(repo), "Create result", user_id=42)
+
+            approved = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(approved)
+            task = store.get_task(task_id)
+            self.assertEqual(task["status"], "FAILED")
+            self.assertTrue(Path(task["worktree_path"]).exists())
+            commit_events = [event for event in store.list_events(task_id) if event["type"] == "commit"]
+            self.assertEqual(len(commit_events), 1, "failed verification must preserve the commit event")
+            commit_event = commit_events[0]
+            self.assertEqual(self._git(repo, "rev-parse", task["branch"]).strip(), commit_event["payload"]["hash"])
+            self.assertTrue(any("驗收未通過" in text for _, text in messenger.messages))
+
+    def test_dirty_verifier_resets_to_commit_and_fails_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = GitWritingRuntime(dirty_during_verify=True)
+            messenger = FakeMessenger()
+            worktrees = RecordingWorktreeManager()
+            orchestrator = Orchestrator(store, runtime, messenger, worktree_manager=worktrees)
+            task_id = orchestrator.start_task(str(repo), "Create result", user_id=42)
+
+            approved = orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42)
+
+            self.assertFalse(approved)
+            task = store.get_task(task_id)
+            self.assertEqual(task["status"], "FAILED")
+            self.assertEqual(worktrees.reset_calls, [task["worktree_path"]])
+            self.assertEqual(self._git(Path(task["worktree_path"]), "status", "--porcelain"), "")
+            self.assertFalse((Path(task["worktree_path"]) / "verifier.tmp").exists())
+            self.assertTrue(any("驗收未通過" in text for _, text in messenger.messages))
+
+    def test_abort_during_verification_keeps_task_aborted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = BlockingVerifyRuntime()
+            messenger = FakeMessenger()
+            registry = FakeProcessRegistry()
+            orchestrator = Orchestrator(
+                store,
+                runtime,
+                messenger,
+                worktree_manager=WorktreeManager(),
+                process_registry=registry,
+            )
+            task_id = orchestrator.start_task(str(repo), "Create result", user_id=42)
+            result = {}
+            thread = threading.Thread(
+                target=lambda: result.setdefault(
+                    "approved",
+                    orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42),
+                )
+            )
+            thread.start()
+            self.assertTrue(runtime.verify_started.wait(timeout=1))
+
+            orchestrator.abort(task_id, user_id=42)
+            runtime.release_verify.set()
+            thread.join(timeout=1)
+
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(result["approved"])
+            self.assertEqual(store.get_task(task_id)["status"], "ABORTED")
+            self.assertEqual(registry.aborted, [task_id])
+            self.assertFalse(any(event["type"] == "verify" for event in store.list_events(task_id)))
+            self.assertNotIn(("system", f"Task {task_id} DONE"), messenger.messages)
+
+    def test_done_report_contains_delivery_commit_branch_and_merge_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            runtime = GitWritingRuntime()
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, runtime, messenger, worktree_manager=WorktreeManager())
+            task_id = orchestrator.start_task(str(repo), "Create result", user_id=42)
+
+            self.assertTrue(orchestrator.approve(task_id, nonce=messenger.approvals[0][1], user_id=42))
+
+            task = store.get_task(task_id)
+            commit_events = [event for event in store.list_events(task_id) if event["type"] == "commit"]
+            self.assertEqual(len(commit_events), 1, "DONE delivery requires a commit event")
+            commit_hash = commit_events[0]["payload"]["hash"]
+            delivered_text = "\n".join(text for _, text in messenger.messages)
+            self.assertIn("交付", delivered_text)
+            self.assertIn(task["branch"], delivered_text)
+            self.assertIn(commit_hash, delivered_text)
+            self.assertIn(task["worktree_path"], delivered_text)
+            self.assertIn(f"cd {repo} && git merge {task['branch']}", delivered_text)
+            self.assertIn("acceptance passed", delivered_text)
+
+    def test_cleanup_preserves_branch_by_default_and_confirm_deletes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp) / "repo")
+            worktrees = WorktreeManager()
+            prepared = worktrees.prepare(repo_path=repo, task_id="cleanup")
+            (prepared.worktree_path / "result.txt").write_text("done\n")
+            self.assertTrue(hasattr(worktrees, "commit_all"), "WorktreeManager.commit_all is required")
+            worktrees.commit_all(prepared.worktree_path, "result")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path=str(repo))
+            store.update_task(
+                task_id,
+                status="DONE",
+                worktree_path=str(prepared.worktree_path),
+                branch=prepared.branch,
+            )
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger(), worktree_manager=worktrees)
+
+            orchestrator.cleanup(task_id)
+
+            self.assertFalse(prepared.worktree_path.exists())
+            self.assertNotEqual(self._git(repo, "branch", "--list", prepared.branch).strip(), "")
+
+            orchestrator.cleanup(task_id, confirm=True)
+
+            self.assertEqual(self._git(repo, "branch", "--list", prepared.branch).strip(), "")
+
+    def _init_repo(self, repo):
+        repo.mkdir()
+        self._git(repo, "init")
+        (repo / "base.txt").write_text("base\n")
+        self._git(repo, "add", "base.txt")
+        self._git(
+            repo,
+            "-c", "user.name=Test User",
+            "-c", "user.email=test@example.com",
+            "commit", "-m", "initial",
+        )
+        return repo
+
+    def _git(self, cwd, *args):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout
 
 
 if __name__ == "__main__":

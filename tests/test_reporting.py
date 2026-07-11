@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from telegram_dual_agent.reporting import GitReporter, build_redacted_report, git_changed_paths
+from telegram_dual_agent.reporting import GitReporter, build_redacted_report, git_changed_paths, redact_secrets
 
 
 class ReportingTests(unittest.TestCase):
@@ -110,3 +110,12 @@ class ReportingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedactBranchNameTests(unittest.TestCase):
+    def test_task_branch_names_survive_redaction_but_real_keys_do_not(self):
+        self.assertEqual(
+            redact_secrets("branch: codex/task-5aebbb558e80c64e"),
+            "branch: codex/task-5aebbb558e80c64e",
+        )
+        self.assertIn("[REDACTED]", redact_secrets("sk-abc12345678 leak"))

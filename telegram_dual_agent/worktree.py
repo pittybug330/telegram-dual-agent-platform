@@ -32,12 +32,37 @@ class WorktreeManager:
         self._git(repo, "worktree", "add", str(worktree_path), "-B", branch, "HEAD")
         return WorktreeResult(repo_path=repo, worktree_path=worktree_path, branch=branch, was_dirty=dirty)
 
-    def cleanup(self, *, repo_path: str | Path, worktree_path: str | Path, branch: str) -> None:
+    def commit_all(self, worktree_path: str | Path, message: str) -> str:
+        path = Path(worktree_path)
+        self._git(path, "add", "-A")
+        status = self._git(path, "status", "--porcelain", capture=True)
+        if not status.strip():
+            return ""
+        self._git(
+            path,
+            "-c",
+            "user.name=telegram-dual-agent",
+            "-c",
+            "user.email=telegram-dual-agent@example.invalid",
+            "commit",
+            "-m",
+            message,
+        )
+        return self._git(path, "rev-parse", "HEAD", capture=True).strip()
+
+    def cleanup(
+        self,
+        *,
+        repo_path: str | Path,
+        worktree_path: str | Path,
+        branch: str,
+        delete_branch: bool = False,
+    ) -> None:
         path = Path(worktree_path)
         if path.exists():
             self._git(Path(repo_path), "worktree", "remove", str(path), "--force")
-        repo = Path(repo_path)
-        self._git(repo, "branch", "-D", branch)
+        if delete_branch:
+            self._git(Path(repo_path), "branch", "-D", branch)
 
     def reset(self, worktree_path: str | Path) -> None:
         path = Path(worktree_path)

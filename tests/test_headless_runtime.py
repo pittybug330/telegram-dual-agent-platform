@@ -45,14 +45,21 @@ class HeadlessRuntimeTests(unittest.TestCase):
 
         runtime.codex_turn("Review this", {}, mode="review")
         runtime.codex_turn("Execute this", {}, mode="execute")
+        runtime.codex_turn("Verify this", {}, mode="verify")
 
         review_argv = runner.calls[0][0]
         execute_argv = runner.calls[1][0]
+        verify_argv = runner.calls[2][0]
         self.assertEqual(review_argv[:2], ["codex", "exec"])
         self.assertIn("--sandbox", review_argv)
         self.assertIn("read-only", review_argv)
         self.assertIn("--output-schema", review_argv)
         self.assertIn("workspace-write", execute_argv)
+        self.assertIn("workspace-write", verify_argv)
+        self.assertIn("independent", verify_argv[2].lower())
+        self.assertIn("exit code", verify_argv[2].lower())
+        self.assertIn("must not modify", verify_argv[2].lower())
+        assert_language_instruction(self, verify_argv[2])
 
     def test_codex_turn_ignores_user_config_to_avoid_global_mcp_failures(self):
         runner = FakeRunner()
