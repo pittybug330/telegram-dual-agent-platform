@@ -147,6 +147,27 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(orchestrator.calls, [("task", "/repo", "build", 42)])
             self.assertEqual(messenger.messages, [])
 
+    def test_task_command_rejects_empty_or_whitespace_argument(self):
+        for arg in ("", "   \t"):
+            with self.subTest(arg=arg), tempfile.TemporaryDirectory() as tmp:
+                store = EventStore(Path(tmp) / "events.sqlite3")
+                orchestrator = FakeOrchestrator()
+                messenger = FakeMessenger()
+                runner = FakeTaskRunner()
+                app = BotApp(
+                    repo_path="/repo",
+                    store=store,
+                    orchestrator=orchestrator,
+                    messenger=messenger,
+                    task_runner=runner,
+                )
+
+                app.handle_command(type("Command", (), {"name": "task", "arg": arg, "user_id": 42})())
+
+                self.assertEqual(messenger.messages, ["Usage: /task <任務描述>"])
+                self.assertEqual(runner.submitted, [])
+                self.assertEqual(orchestrator.calls, [])
+
     def test_cleanup_parses_confirm_argument(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")

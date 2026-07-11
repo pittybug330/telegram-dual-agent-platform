@@ -24,7 +24,10 @@ class BotApp:
         user_id = getattr(command, "user_id", None)
 
         if name == "task":
-            self._submit(lambda: self._start_task(command.arg, user_id=user_id))
+            if not command.arg.strip():
+                self.messenger.post_system_message("Usage: /task <任務描述>")
+            else:
+                self._submit(lambda: self._start_task(command.arg, user_id=user_id))
         elif name == "approve":
             task_id, nonce = self._approval_parts(command)
             if task_id and nonce:
