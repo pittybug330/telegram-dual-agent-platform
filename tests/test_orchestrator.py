@@ -553,6 +553,23 @@ class DynamicSkillCatalog:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_orchestrator_role_prompts_use_plain_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            prompts = [
+                orchestrator._build_planning_prompt("Add README"),
+                orchestrator._build_revision_prompt("Needs revision"),
+                orchestrator._build_final_confirmation_prompt("Looks good"),
+                orchestrator._build_execution_prompt(task_id, {"original_task": "Add README"}),
+            ]
+
+            for prompt in prompts:
+                with self.subTest(prompt=prompt[:40]):
+                    self.assertIn("general adult reader", prompt)
+
     def test_start_task_acknowledges_before_any_agent_message(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")

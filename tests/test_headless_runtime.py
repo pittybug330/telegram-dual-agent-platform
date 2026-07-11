@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from telegram_dual_agent import prompting
 from telegram_dual_agent.headless_runtime import (
     CLAUDE_PLANNER_PROMPT,
     CODEX_EXECUTOR_PROMPT,
@@ -25,6 +26,19 @@ class FakeRunner:
 
 
 class HeadlessRuntimeTests(unittest.TestCase):
+    def test_plain_language_instruction_targets_general_adult_reader(self):
+        self.assertIn("general adult reader", prompting.PLAIN_LANGUAGE_INSTRUCTION)
+
+    def test_headless_role_prompts_use_plain_language(self):
+        for prompt in [
+            CLAUDE_PLANNER_PROMPT,
+            CODEX_REVIEWER_PROMPT,
+            CODEX_EXECUTOR_PROMPT,
+            CODEX_VERIFIER_PROMPT,
+        ]:
+            with self.subTest(prompt=prompt[:40]):
+                self.assertIn("general adult reader", prompt)
+
     def test_claude_turn_uses_configured_model_and_omits_flag_by_default(self):
         configured_runner = FakeRunner()
         configured = HeadlessAgentRuntime(
