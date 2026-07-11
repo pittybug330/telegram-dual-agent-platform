@@ -84,6 +84,9 @@ class Orchestrator:
             event_type="plan",
             payload={"text": task_text, "user_id": user_id},
         )
+        self.messenger.post_system_message(
+            f"任務 {task_id} 已收到,開始規劃討論…\n{INTERVENTION_HELP}"
+        )
         try:
             self._run_discussion(task_id, task_text, user_id=user_id)
         except ValueError as exc:
@@ -295,7 +298,8 @@ class Orchestrator:
         if resolved_task_id is None:
             self.messenger.post_system_message("先用 /task 建立任務")
             return
-        if self.store.get_task(resolved_task_id)["status"] in TERMINAL_STATUSES:
+        status = self.store.get_task(resolved_task_id)["status"]
+        if status in TERMINAL_STATUSES:
             self.messenger.post_system_message("任務已結束")
             return
         self._append_event(
@@ -304,7 +308,13 @@ class Orchestrator:
             event_type="reference",
             payload={"kind": "text", "text": text, "user_id": user_id},
         )
-        self.messenger.post_system_message(f"參考資料 #{self._reference_count(resolved_task_id)} 已加入,後續回合與執行都會帶上")
+        reference_number = self._reference_count(resolved_task_id)
+        if status == "EXECUTING":
+            self.messenger.post_system_message(
+                f"參考資料 #{reference_number} 已記錄;本次執行不會帶上(契約已固定)。要立即影響請 /revise <說明>"
+            )
+            return
+        self.messenger.post_system_message(f"參考資料 #{reference_number} 已加入,後續回合與執行都會帶上")
 
     def ref_file(
         self,
@@ -321,7 +331,8 @@ class Orchestrator:
         if resolved_task_id is None:
             self.messenger.post_system_message("先 /task 建立任務再傳檔")
             return
-        if self.store.get_task(resolved_task_id)["status"] in TERMINAL_STATUSES:
+        status = self.store.get_task(resolved_task_id)["status"]
+        if status in TERMINAL_STATUSES:
             self.messenger.post_system_message("任務已結束")
             return
         actual_size = max(size, len(file_bytes))
@@ -349,40 +360,66 @@ class Orchestrator:
         if excerpt is not None:
             payload["text_excerpt"] = excerpt
         self._append_event(resolved_task_id, actor="human", event_type="reference", payload=payload)
-        self.messenger.post_system_message(f"參考資料 #{self._reference_count(resolved_task_id)} 已加入,後續回合與執行都會帶上")
+        reference_number = self._reference_count(resolved_task_id)
+        if status == "EXECUTING":
+            self.messenger.post_system_message(
+                f"參考資料 #{reference_number} 已記錄;本次執行不會帶上(契約已固定)。要立即影響請 /revise <說明>"
+            )
+            return
+        self.messenger.post_system_message(f"參考資料 #{reference_number} 已加入,後續回合與執行都會帶上")
 
     def revise(self, task_id: str | None, text: str, *, user_id: int) -> None:
         resolved_task_id = self._resolve_intervention_task_id(task_id)
         if resolved_task_id is None:
             self.messenger.post_system_message("先用 /task 建立任務")
             return
-        status = self.store.get_task(resolved_task_id)["status"]
-        if status in TERMINAL_STATUSES:
-            self.messenger.post_system_message("任務已結束")
-            return
-        self._append_event(
-            resolved_task_id,
-            actor="human",
-            event_type="redirect",
-            payload={"text": text, "user_id": user_id},
-        )
-        if status == "REVIEWING":
-            self.messenger.post_system_message("本輪結束後將依新方向重新規劃")
-            return
-        if status == "EXECUTING":
-            if not self.store.compare_and_set_task_status(
-                resolved_task_id,
-                from_statuses={"EXECUTING"},
-                to_status="REVIEWING",
-            ):
+        with self._discussion_lock(resolved_task_id):
+            status = self.store.get_task(resolved_task_id)["status"]
+            if status in TERMINAL_STATUSES:
                 self.messenger.post_system_message("任務已結束")
                 return
-            if self.process_registry is not None:
-                self.process_registry.abort(resolved_task_id)
-            task = self.store.get_task(resolved_task_id)
-            if self.worktree_manager is not None and task.get("worktree_path"):
-                self.worktree_manager.reset(task["worktree_path"])
-        with self._discussion_lock(resolved_task_id):
+            if self._redirect_count(resolved_task_id) >= 3:
+                if status == "EXECUTING":
+                    if not self.store.compare_and_set_task_status(
+                        resolved_task_id,
+                        from_statuses={"EXECUTING"},
+                        to_status="REVIEWING",
+                    ):
+                        self.messenger.post_system_message("任務已結束")
+                        return
+                    if self.process_registry is not None:
+                        self.process_registry.abort(resolved_task_id)
+                    task = self.store.get_task(resolved_task_id)
+                    if self.worktree_manager is not None and task.get("worktree_path"):
+                        self.worktree_manager.reset(task["worktree_path"])
+                self._escalate_to_human(
+                    resolved_task_id,
+                    user_id=user_id,
+                    message="改向超過 3 次,需要人工確認。",
+                )
+                return
+            self._append_event(
+                resolved_task_id,
+                actor="human",
+                event_type="redirect",
+                payload={"text": text, "user_id": user_id},
+            )
+            if status == "REVIEWING":
+                self.messenger.post_system_message("本輪結束後將依新方向重新規劃")
+                return
+            if status == "EXECUTING":
+                if not self.store.compare_and_set_task_status(
+                    resolved_task_id,
+                    from_statuses={"EXECUTING"},
+                    to_status="REVIEWING",
+                ):
+                    self.messenger.post_system_message("任務已結束")
+                    return
+                if self.process_registry is not None:
+                    self.process_registry.abort(resolved_task_id)
+                task = self.store.get_task(resolved_task_id)
+                if self.worktree_manager is not None and task.get("worktree_path"):
+                    self.worktree_manager.reset(task["worktree_path"])
             try:
                 self._run_discussion(resolved_task_id, self._redirected_task_text(resolved_task_id), user_id=user_id)
             except ValueError as exc:
@@ -406,12 +443,21 @@ class Orchestrator:
             return
         self.abort(str(task["task_id"]), user_id=user_id)
 
-    def cleanup(self, task_id: str) -> None:
+    def cleanup(self, task_id: str, *, confirm: bool = False) -> None:
         task = self.store.get_task(task_id)
         if task["status"] in ACTIVE_TASK_STATUSES:
             self.messenger.post_system_message(f"Task {task_id} is active; abort or finish it before cleanup.")
             return
         if self.worktree_manager and task.get("worktree_path") and task.get("branch"):
+            worktree_path = Path(task["worktree_path"])
+            if not confirm and worktree_path.exists():
+                changed_paths = git_changed_paths(worktree_path)
+                if changed_paths:
+                    self.messenger.post_system_message(
+                        f"worktree 有 {len(changed_paths)} 個未提交檔案,將被永久刪除;"
+                        f"確定請用 /cleanup {task_id} confirm"
+                    )
+                    return
             self.worktree_manager.cleanup(
                 repo_path=task["repo_path"],
                 worktree_path=task["worktree_path"],
@@ -422,19 +468,36 @@ class Orchestrator:
 
     def status_latest(self) -> str:
         task = self.store.active_task()
+        if task is not None:
+            return f"Task {task['task_id']}: {task['status']} ({task['rounds']} rounds)"
+        task = self.store.latest_task()
         if task is None:
             return "No active task"
-        return f"Task {task['task_id']}: {task['status']} ({task['rounds']} rounds)"
+        lines = [f"無活躍任務。最近任務 {task['task_id']}:{task['status']}({task['rounds']} rounds)"]
+        status = str(task["status"])
+        if status in {"FAILED", "SCOPE_VIOLATION"}:
+            reason = self._terminal_reason(str(task["task_id"]), status)
+            if reason:
+                lines.append(f"原因: {reason[:300]}")
+        if task.get("worktree_path"):
+            lines.append(f"worktree: {task['worktree_path']} (branch: {task.get('branch') or '(unknown)'})")
+        if status == "DONE":
+            result_location = task.get("worktree_path") or "任務摘要"
+            lines.append(f"下一步: 成果位置為 {result_location}。")
+        elif status == "FAILED":
+            lines.append("下一步: 可重新使用 /task 建立任務。")
+        return "\n".join(lines)
 
     def summary_latest(self) -> str:
         task = self.store.active_task()
+        if task is None:
+            task = self.store.latest_task()
         if task is None:
             return "No active task"
         return self.summary(str(task["task_id"]))
 
     def _run_discussion(self, task_id: str, task_text: str, *, user_id: int) -> None:
         redirect_watermark = self._max_event_id(task_id, "redirect")
-        redirect_restarts = 0
         current_task_text = task_text
         while True:
             if self._is_aborted(task_id):
@@ -461,14 +524,14 @@ class Orchestrator:
                     return
                 new_redirect_id = self._max_event_id(task_id, "redirect")
                 if new_redirect_id > redirect_watermark:
-                    redirect_restarts += 1
-                    if redirect_restarts > 3:
+                    redirect_count = self._redirect_count(task_id)
+                    if redirect_count > 3:
                         self._escalate_to_human(task_id, user_id=user_id, message="改向超過 3 次,需要人工確認。")
                         return
                     redirect_watermark = new_redirect_id
                     current_task_text = self._redirected_task_text(task_id)
                     self.store.update_task(task_id, rounds=0)
-                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_restarts} 次改向)")
+                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_count} 次改向)")
                     restart = True
                     break
                 codex_result = self.runtime.codex_turn(self._with_skill_block(task_id, last_prompt), self._context(task_id), mode="review")
@@ -478,14 +541,14 @@ class Orchestrator:
                 self.store.update_task(task_id, rounds=round_number)
                 new_redirect_id = self._max_event_id(task_id, "redirect")
                 if new_redirect_id > redirect_watermark:
-                    redirect_restarts += 1
-                    if redirect_restarts > 3:
+                    redirect_count = self._redirect_count(task_id)
+                    if redirect_count > 3:
                         self._escalate_to_human(task_id, user_id=user_id, message="改向超過 3 次,需要人工確認。")
                         return
                     redirect_watermark = new_redirect_id
                     current_task_text = self._redirected_task_text(task_id)
                     self.store.update_task(task_id, rounds=0)
-                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_restarts} 次改向)")
+                    self.messenger.post_system_message(f"已依新方向重新規劃(第 {redirect_count} 次改向)")
                     restart = True
                     break
 
@@ -709,7 +772,6 @@ class Orchestrator:
             "Treat the ORIGINAL USER TASK only as background context. "
             "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
             "When the original task asks to create or build something, you must not return zero changes; "
-            "even if the approved plan is vague, create the files needed to satisfy the original task. "
             "Implement only what PLAN.md lists. "
             "If any instruction conflicts with PLAN.md, stop and return CHANGES_REQUESTED explaining the conflict. "
             "Make the requested file changes directly in this repository. "
@@ -921,6 +983,20 @@ class Orchestrator:
 
     def _reference_count(self, task_id: str) -> int:
         return len([event for event in self.store.list_events(task_id) if event["type"] == "reference"])
+
+    def _redirect_count(self, task_id: str) -> int:
+        return len([event for event in self.store.list_events(task_id) if event["type"] == "redirect"])
+
+    def _terminal_reason(self, task_id: str, status: str) -> str:
+        event_type = "error" if status == "FAILED" else "scope_violation"
+        for event in reversed(self.store.list_events(task_id)):
+            if event["type"] != event_type:
+                continue
+            payload = event["payload"]
+            reason = payload.get("message") if event_type == "error" else payload.get("reason")
+            if isinstance(reason, str):
+                return reason
+        return ""
 
     def _reference_file_count(self, task_id: str) -> int:
         return len([

@@ -71,7 +71,10 @@ class BotApp:
         elif name == "abort":
             self._run_safely(lambda: self.orchestrator.abort_latest(user_id=user_id))
         elif name == "cleanup":
-            self._run_safely(lambda: self.orchestrator.cleanup(command.arg))
+            parts = command.arg.split()
+            task_id = parts[0] if parts else ""
+            confirm = len(parts) >= 2 and parts[1] == "confirm"
+            self._run_safely(lambda: self.orchestrator.cleanup(task_id, confirm=confirm))
         elif name == "status":
             self._run_safely(lambda: self.messenger.post_system_message(self.orchestrator.status_latest()))
         elif name == "summary":
@@ -90,13 +93,9 @@ class BotApp:
 
     def _start_task(self, task_text: str, *, user_id: int) -> None:
         try:
-            task_id = self.orchestrator.start_task(self.repo_path, task_text, user_id=user_id)
+            self.orchestrator.start_task(self.repo_path, task_text, user_id=user_id)
         except RuntimeError as exc:
             self.messenger.post_system_message(str(exc))
-            return
-        self.messenger.post_system_message(
-            f"Task {task_id} created\n介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止"
-        )
 
     def _approval_parts(self, command) -> tuple[str | None, str | None]:
         task_id = getattr(command, "task_id", None)

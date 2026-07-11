@@ -41,8 +41,8 @@ class FakeOrchestrator:
     def abort_latest(self, *, user_id):
         self.calls.append(("abort_latest", user_id))
 
-    def cleanup(self, task_id):
-        self.calls.append(("cleanup", task_id))
+    def cleanup(self, task_id, *, confirm=False):
+        self.calls.append(("cleanup", task_id, confirm))
 
     def summary_latest(self):
         return "summary"
@@ -118,7 +118,7 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(orchestrator.calls[5], ("revise", None, "change direction", 42))
             self.assertEqual(orchestrator.calls[6], ("ref_file", None, "notes.txt", "text/plain", 5, b"hello", "caption", 42))
             self.assertEqual(orchestrator.calls[7], ("abort_latest", 42))
-            self.assertEqual(orchestrator.calls[8], ("cleanup", "task-1"))
+            self.assertEqual(orchestrator.calls[8], ("cleanup", "task-1", False))
             self.assertIn("status", messenger.messages)
             self.assertIn("summary", messenger.messages)
             self.assertIn("Reply with /inject <text> to add guidance.", messenger.messages)
@@ -145,10 +145,17 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(len(runner.submitted), 1)
             runner.submitted[0]()
             self.assertEqual(orchestrator.calls, [("task", "/repo", "build", 42)])
-            self.assertIn(
-                "Task task-1 created\n介入指令:/inject 補充指導|/ref 加參考資料|/revise 改向|/abort 中止",
-                messenger.messages,
-            )
+            self.assertEqual(messenger.messages, [])
+
+    def test_cleanup_parses_confirm_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            orchestrator = FakeOrchestrator()
+            app = BotApp(repo_path="/repo", store=store, orchestrator=orchestrator, messenger=FakeMessenger())
+
+            app.handle_command(type("Command", (), {"name": "cleanup", "arg": "task-1 confirm", "user_id": 42})())
+
+            self.assertEqual(orchestrator.calls, [("cleanup", "task-1", True)])
 
     def test_approve_and_inject_commands_are_submitted_to_background_runner(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -209,6 +209,37 @@ class EndlessRedirectRuntime(FakeRuntime):
         return result
 
 
+class ThreeRedirectRuntime(FakeRuntime):
+    def __init__(self, store, task_id_holder):
+        super().__init__(
+            claude_outputs=[
+                {"fields": {"status": "PROPOSING"}, "text": f"Plan {index}", "session_id": f"c{index}"}
+                for index in range(1, 4)
+            ]
+            + [{"fields": {"status": "AGREED"}, "text": "Final plan", "session_id": "c4"}],
+            codex_outputs=[
+                {"fields": {"verdict": "CHANGES_REQUESTED"}, "text": f"Review {index}", "session_id": f"x{index}"}
+                for index in range(1, 4)
+            ]
+            + [{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x4"}],
+        )
+        self.store = store
+        self.task_id_holder = task_id_holder
+        self.redirects = 0
+
+    def codex_turn(self, prompt, ctx, mode):
+        result = super().codex_turn(prompt, ctx, mode)
+        if mode == "review" and self.redirects < 3:
+            self.redirects += 1
+            self.store.append_event(
+                self.task_id_holder["task_id"],
+                actor="human",
+                event_type="redirect",
+                payload={"text": f"Redirect {self.redirects}", "user_id": 42},
+            )
+        return result
+
+
 class AbortAfterReviewRuntime(FakeRuntime):
     def __init__(self, store, task_id_holder):
         super().__init__(
@@ -437,6 +468,22 @@ class DynamicSkillCatalog:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_start_task_acknowledges_before_any_agent_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            messenger = FakeMessenger()
+            runtime = FakeRuntime(
+                claude_outputs=[{"fields": {"status": "AGREED"}, "text": "Agreed", "session_id": "c1"}],
+                codex_outputs=[{"fields": {"verdict": "APPROVE"}, "text": "Approved", "session_id": "x1"}],
+            )
+
+            task_id = Orchestrator(store, runtime, messenger).start_task("/repo", "Build it", user_id=42)
+
+            self.assertEqual(messenger.messages[0][0], "system")
+            self.assertIn(f"任務 {task_id} 已收到", messenger.messages[0][1])
+            first_agent_index = next(index for index, message in enumerate(messenger.messages) if message[0] != "system")
+            self.assertEqual(first_agent_index, 1)
+
     def test_scope_glob_star_does_not_cross_slashes_but_double_star_does(self):
         self.assertTrue(_matches_any("src/app.py", ["src/*"]))
         self.assertFalse(_matches_any("src/a/b.py", ["src/*"]))
@@ -519,6 +566,31 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("references:", plan_text)
             self.assertIn("reference-", plan_text)
             self.assertIn("[truncated]", plan_text)
+
+    def test_ref_and_ref_file_during_execution_are_recorded_with_honest_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="EXECUTING")
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger)
+
+            orchestrator.ref(task_id, "late text", user_id=42)
+            orchestrator.ref_file(
+                task_id,
+                file_name="late.txt",
+                mime_type="text/plain",
+                size=4,
+                file_bytes=b"late",
+                caption="",
+                user_id=42,
+            )
+
+            self.assertEqual([event["type"] for event in store.list_events(task_id)], ["reference", "reference"])
+            self.assertEqual(len(messenger.messages), 2)
+            for _, message in messenger.messages:
+                self.assertIn("本次執行不會帶上", message)
+                self.assertIn("/revise <說明>", message)
 
     def test_file_reference_embeds_text_excerpt_and_copies_to_agent_refs_without_scope_violation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -651,7 +723,7 @@ class OrchestratorTests(unittest.TestCase):
             task_id = Orchestrator(store, runtime, messenger, max_rounds=6).start_task("/repo", "Build it", user_id=42)
 
             self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
-            self.assertEqual([m[0] for m in messenger.messages[:3]], ["claude", "codex", "claude"])
+            self.assertEqual([m[0] for m in messenger.messages if m[0] != "system"][:3], ["claude", "codex", "claude"])
             self.assertEqual(messenger.approvals[0][0], task_id)
 
     def test_claude_revision_context_resumes_latest_claude_session_and_prompt_keeps_original_task(self):
@@ -697,7 +769,10 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(store.get_task(task_id)["status"], "AWAITING_APPROVAL")
             self.assertEqual(store.get_task(task_id)["rounds"], 2)
             self.assertEqual(runtime.modes, ["review", "review"])
-            self.assertEqual([m[0] for m in messenger.messages[:4]], ["claude", "codex", "claude", "codex"])
+            self.assertEqual(
+                [m[0] for m in messenger.messages if m[0] != "system"][:4],
+                ["claude", "codex", "claude", "codex"],
+            )
             self.assertEqual(len(messenger.approvals), 1)
 
     def test_max_rounds_escalates_to_human_without_execution(self):
@@ -954,6 +1029,30 @@ class OrchestratorTests(unittest.TestCase):
 
             self.assertEqual(worktrees.cleaned, [("/repo", "/worktree", "codex/task-1")])
 
+    def test_cleanup_preserves_dirty_worktree_until_confirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree_path = Path(tmp) / "cleanup-worktree"
+            worktree_path.mkdir()
+            subprocess.run(["git", "init"], cwd=worktree_path, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            (worktree_path / "result.txt").write_text("uncommitted\n")
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="DONE", worktree_path=str(worktree_path), branch="codex/task-1")
+            worktrees = FakeWorktreeManager()
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger, worktree_manager=worktrees)
+
+            orchestrator.cleanup(task_id)
+
+            self.assertEqual(worktrees.cleaned, [])
+            self.assertTrue(worktree_path.exists())
+            self.assertIn("worktree 有 1 個未提交檔案", messenger.messages[-1][1])
+            self.assertIn(f"/cleanup {task_id} confirm", messenger.messages[-1][1])
+
+            orchestrator.cleanup(task_id, confirm=True)
+
+            self.assertEqual(worktrees.cleaned, [("/repo", str(worktree_path), "codex/task-1")])
+
     def test_cleanup_rejects_active_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -967,6 +1066,46 @@ class OrchestratorTests(unittest.TestCase):
 
             self.assertEqual(worktrees.cleaned, [])
             self.assertTrue(any("active" in message[1] for message in messenger.messages))
+
+    def test_status_and_summary_fall_back_to_latest_done_task_with_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(
+                task_id,
+                status="DONE",
+                rounds=2,
+                worktree_path="/tmp/task-worktree",
+                branch="codex/task-1",
+            )
+            store.append_event(task_id, actor="codex", event_type="execute", payload={"text": "Completed result"})
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            status = orchestrator.status_latest()
+            summary = orchestrator.summary_latest()
+
+            self.assertIn(f"無活躍任務。最近任務 {task_id}:DONE(2 rounds)", status)
+            self.assertIn("/tmp/task-worktree", status)
+            self.assertIn("codex/task-1", status)
+            self.assertIn("成果位置", status)
+            self.assertIn(f"Task {task_id} summary:", summary)
+            self.assertIn("Completed result", summary)
+
+    def test_status_falls_back_to_latest_failed_task_with_last_error_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="FAILED", rounds=1)
+            store.append_event(task_id, actor="system", event_type="error", payload={"message": "older failure"})
+            store.append_event(task_id, actor="system", event_type="error", payload={"message": "latest failure reason"})
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            status = orchestrator.status_latest()
+
+            self.assertIn(f"無活躍任務。最近任務 {task_id}:FAILED(1 rounds)", status)
+            self.assertIn("latest failure reason", status)
+            self.assertNotIn("older failure", status)
+            self.assertIn("/task", status)
 
     def test_inject_records_human_guidance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1187,6 +1326,82 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
             self.assertTrue(any("改向" in message[1] for message in messenger.messages))
 
+    def test_redirect_limit_accumulates_across_discussion_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id_holder = {}
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(
+                store,
+                ThreeRedirectRuntime(store, task_id_holder),
+                messenger,
+                max_rounds=3,
+            )
+            task_id = store.create_task(repo_path="/repo")
+            task_id_holder["task_id"] = task_id
+            store.append_event(task_id, actor="human", event_type="plan", payload={"text": "Build it"})
+
+            orchestrator._run_discussion(task_id, "Build it", user_id=42)
+            self.assertEqual(len([event for event in store.list_events(task_id) if event["type"] == "redirect"]), 3)
+            store.update_task(task_id, status="REVIEWING")
+            messenger.messages.clear()
+            orchestrator.runtime = RedirectingReviewRuntime(store, task_id_holder)
+
+            orchestrator._run_discussion(task_id, "Build it", user_id=42)
+
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
+            self.assertTrue(any("改向超過 3 次" in message[1] for message in messenger.messages))
+
+    def test_concurrent_fourth_redirect_escalates_without_recording_extra_redirect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            store.update_task(task_id, status="REVIEWING")
+            for index in range(2):
+                store.append_event(
+                    task_id,
+                    actor="human",
+                    event_type="redirect",
+                    payload={"text": f"Redirect {index + 1}", "user_id": 42},
+                )
+            messenger = FakeMessenger()
+            orchestrator = Orchestrator(store, FakeRuntime([], []), messenger)
+            original_redirect_count = orchestrator._redirect_count
+            count_barrier = threading.Barrier(2)
+
+            def synchronized_redirect_count(resolved_task_id):
+                count = original_redirect_count(resolved_task_id)
+                try:
+                    count_barrier.wait(timeout=0.2)
+                except threading.BrokenBarrierError:
+                    pass
+                return count
+
+            orchestrator._redirect_count = synchronized_redirect_count
+            errors = []
+
+            def revise(text):
+                try:
+                    orchestrator.revise(task_id, text, user_id=42)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=revise, args=("Redirect 3",)),
+                threading.Thread(target=revise, args=("Redirect 4",)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=1)
+
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            redirects = [event for event in store.list_events(task_id) if event["type"] == "redirect"]
+            self.assertEqual(len(redirects), 3)
+            self.assertEqual(store.get_task(task_id)["status"], "AWAITING_HUMAN")
+            self.assertTrue(any("改向超過 3 次" in message[1] for message in messenger.messages))
+
     def test_transcript_writer_receives_orchestrator_events(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")
@@ -1283,7 +1498,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("ORIGINAL USER TASK only as background context", prompt)
             self.assertIn("empty repository is a normal starting point", prompt)
             self.assertIn("must not return zero changes", prompt)
-            self.assertIn("create the files needed to satisfy the original task", prompt)
+            self.assertNotIn("even if the approved plan is vague", prompt)
 
     def test_execution_prompt_requests_traditional_chinese_but_keeps_markers_english(self):
         with tempfile.TemporaryDirectory() as tmp:
