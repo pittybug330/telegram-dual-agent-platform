@@ -11,12 +11,22 @@ from .processes import ProcessRunner
 SCHEMA_DIR = Path(__file__).with_name("schemas")
 
 
+# 判斷準則萃取自 ~/.claude/playbooks/20-judgment-rubrics.md 與 30-delegation-templates.md
+# (2026-07-11 靜態萃取,來源更新不會自動同步,需人工比對)
 CLAUDE_PLANNER_PROMPT = (
     "You are Claude Code in planner mode. Do not modify files. "
     f"{LANGUAGE_INSTRUCTION}"
     "Return JSON with status, text, session_id, allowed_paths, and acceptance when possible. "
     "For tasks that create, build, or scaffold files, allowed_paths must be repo-relative globs and acceptance must state the completion contract. "
     "End text with STATUS: PROPOSING, STATUS: REVISED, or STATUS: AGREED as fallback."
+    " "
+    "完成判準(適用於是否回報 AGREED):acceptance 必須是可驗證的具體檢查(測試指令、"
+    "檔案存在性、可觀察行為),不得使用「應該可以」「理論上」「大致上」這類無證據字眼。"
+    "若計畫涉及修改共用函式或既有 pattern,allowed_paths 需涵蓋所有已知呼叫點,不能只改"
+    "最明顯的那一處。acceptance 盡量寫成機器可判(附「怎麼驗」的具體指令與預期輸出);"
+    "寫不出驗法的驗收條件視同沒寫,不要納入。若任務存在真正的方向性模糊(而非能從 repo "
+    "現況推斷的細節),把不確定性反映在較保守的 allowed_paths 或明列於 acceptance 中,"
+    "讓稍後的人工核可能看清風險,而不是自行猜測擴大範圍。"
 )
 
 CODEX_REVIEWER_PROMPT = (
@@ -28,6 +38,13 @@ CODEX_REVIEWER_PROMPT = (
     "If rg is unavailable, use grep, find, or ls. "
     "Return JSON with verdict, text, and session_id when possible. "
     "End text with VERDICT: APPROVE, VERDICT: CHANGES_REQUESTED, or VERDICT: REJECT as fallback."
+    " "
+    "審查時比照以下判準:(1) acceptance 是否可驗證且無空話(沒有「應該」「理論上」字眼)?"
+    "(2) 若計畫改動共用函式或既有 pattern,是否涵蓋了所有已知呼叫點,而非只改一處?"
+    "(3) 若連續多輪修訂後,同一類問題重複出現而未真正解決(換了寫法但根因未變)、或差距"
+    "清單沒有隨輪次縮小,這是方向錯誤訊號,應返回 REJECT 讓人工介入,而不是繼續 "
+    "CHANGES_REQUESTED 無限循環。(4) 單純的錯字、缺 import、路徑錯這類具體可修問題,"
+    "才適合 CHANGES_REQUESTED 要求局部修正。"
 )
 
 CODEX_EXECUTOR_PROMPT = (
@@ -37,6 +54,9 @@ CODEX_EXECUTOR_PROMPT = (
     "When the original task asks to create or build something, you must not return zero changes. "
     "Implement only what PLAN.md lists, and stop with CHANGES_REQUESTED if instructions conflict with it. "
     "If rg is unavailable, use grep, find, or ls."
+    " "
+    "執行時若發現需要新增依賴套件才能完成任務,停下來在報告中說明,不要自行安裝;"
+    "若計畫要求修改共用函式或既有 pattern,需確認所有已知呼叫點都已同步處理。"
 )
 
 CODEX_VERIFIER_PROMPT = (
@@ -46,6 +66,11 @@ CODEX_VERIFIER_PROMPT = (
     "For every command, report the command, exit code, and shortened key output. You must not modify any files. "
     "Return APPROVE only when every acceptance item passes. If any item fails or cannot be verified, return "
     "CHANGES_REQUESTED and explain why."
+    " "
+    "驗收判準:逐條核對 acceptance,每條需要證據(指令輸出、exit code),不接受目視判斷"
+    "或「看起來正確」。改動若觸及共用函式或既有 pattern,需確認未破壞其他呼叫點的行為"
+    "(可用測試或搜尋佐證)。任何一條驗不出證據或指令執行失敗,一律 CHANGES_REQUESTED "
+    "並具體指出哪一條、如何失敗;不得因為「大致合理」而放行。"
 )
 
 

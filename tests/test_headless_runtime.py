@@ -5,6 +5,7 @@ from telegram_dual_agent.headless_runtime import (
     CLAUDE_PLANNER_PROMPT,
     CODEX_EXECUTOR_PROMPT,
     CODEX_REVIEWER_PROMPT,
+    CODEX_VERIFIER_PROMPT,
     HeadlessAgentRuntime,
     SCHEMA_DIR,
 )
@@ -192,6 +193,21 @@ class HeadlessRuntimeTests(unittest.TestCase):
         self.assertIn("ORIGINAL USER TASK only as background context", CODEX_EXECUTOR_PROMPT)
         self.assertIn("empty repository is a normal starting point", CODEX_EXECUTOR_PROMPT)
         self.assertIn("must not return zero changes", CODEX_EXECUTOR_PROMPT)
+
+    def test_claude_planner_prompt_includes_verifiable_acceptance_criteria(self):
+        self.assertIn("完成判準", CLAUDE_PLANNER_PROMPT)
+        self.assertIn("acceptance 盡量寫成機器可判", CLAUDE_PLANNER_PROMPT)
+
+    def test_codex_reviewer_prompt_includes_judgment_criteria(self):
+        self.assertIn("審查時比照以下判準", CODEX_REVIEWER_PROMPT)
+        self.assertIn("REJECT", CODEX_REVIEWER_PROMPT)
+
+    def test_codex_executor_prompt_stops_before_adding_dependencies(self):
+        self.assertIn("新增依賴套件", CODEX_EXECUTOR_PROMPT)
+
+    def test_codex_verifier_prompt_requires_evidence_for_each_acceptance_item(self):
+        self.assertIn("逐條核對 acceptance", CODEX_VERIFIER_PROMPT)
+        self.assertIn("不接受目視判斷", CODEX_VERIFIER_PROMPT)
 
     def test_headless_role_prompts_request_traditional_chinese_but_keep_markers_english(self):
         for prompt in [CLAUDE_PLANNER_PROMPT, CODEX_REVIEWER_PROMPT, CODEX_EXECUTOR_PROMPT]:
