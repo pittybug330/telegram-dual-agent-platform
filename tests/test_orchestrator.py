@@ -553,6 +553,34 @@ class DynamicSkillCatalog:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_orchestrator_role_prompts_use_matching_personas_after_plain_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp) / "events.sqlite3")
+            task_id = store.create_task(repo_path="/repo")
+            orchestrator = Orchestrator(store, FakeRuntime([], []), FakeMessenger())
+
+            claude_prompts = [
+                orchestrator._build_planning_prompt("Add README"),
+                orchestrator._build_revision_prompt("Needs revision"),
+                orchestrator._build_final_confirmation_prompt("Looks good"),
+            ]
+            for prompt in claude_prompts:
+                with self.subTest(role="claude", prompt=prompt[:40]):
+                    self.assertIn("uncle figure", prompt)
+                    self.assertNotIn("ice-queen persona", prompt)
+                    self.assertLess(prompt.index("general adult reader"), prompt.index("uncle figure"))
+
+            execution_prompt = orchestrator._build_execution_prompt(
+                task_id,
+                {"original_task": "Add README"},
+            )
+            self.assertIn("ice-queen persona", execution_prompt)
+            self.assertNotIn("uncle figure", execution_prompt)
+            self.assertLess(
+                execution_prompt.index("general adult reader"),
+                execution_prompt.index("ice-queen persona"),
+            )
+
     def test_orchestrator_role_prompts_use_plain_language(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp) / "events.sqlite3")

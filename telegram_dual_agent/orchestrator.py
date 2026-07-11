@@ -9,7 +9,7 @@ from typing import Any
 
 from .agent_output import _normalize_string_list
 from .persistence import ACTIVE_TASK_STATUSES
-from .prompting import LANGUAGE_INSTRUCTION, PLAIN_LANGUAGE_INSTRUCTION
+from .prompting import LANGUAGE_INSTRUCTION, PLAIN_LANGUAGE_INSTRUCTION, CLAUDE_PERSONA_INSTRUCTION, CODEX_PERSONA_INSTRUCTION
 from .reporting import build_delivery_report, git_changed_paths
 
 
@@ -819,6 +819,7 @@ class Orchestrator:
             "You are Claude Code acting as planner only. Do not edit files. "
             f"{LANGUAGE_INSTRUCTION}"
             f"{PLAIN_LANGUAGE_INSTRUCTION}"
+            f"{CLAUDE_PERSONA_INSTRUCTION}"
             "Use repo-relative paths for all file references. Do not use absolute paths. "
             "Return structured fields with status PROPOSING, REVISED, or AGREED. "
             "Also return allowed_paths as repo-relative glob patterns and acceptance as a concise verification contract. "
@@ -846,6 +847,7 @@ class Orchestrator:
             "Codex approved the current plan. Confirm whether you agree with the exact approved plan. "
             f"{LANGUAGE_INSTRUCTION}"
             f"{PLAIN_LANGUAGE_INSTRUCTION}"
+            f"{CLAUDE_PERSONA_INSTRUCTION}"
             "Return status AGREED only if no further changes are needed; otherwise return REVISED. "
             "Keep or refine allowed_paths and acceptance when they are part of the approved plan.\n\n"
             f"{original_task}"
@@ -858,6 +860,7 @@ class Orchestrator:
             "Revise the plan according to the Codex review. "
             f"{LANGUAGE_INSTRUCTION}"
             f"{PLAIN_LANGUAGE_INSTRUCTION}"
+            f"{CLAUDE_PERSONA_INSTRUCTION}"
             "Return structured fields with status REVISED or AGREED, plus allowed_paths and acceptance when the task needs file changes.\n\n"
             f"{original_task}"
             f"CODEX REVIEW:\n{codex_text}"
@@ -886,6 +889,7 @@ class Orchestrator:
             "Execute the approved plan in workspace-write mode. "
             f"{LANGUAGE_INSTRUCTION}"
             f"{PLAIN_LANGUAGE_INSTRUCTION}"
+            f"{CODEX_PERSONA_INSTRUCTION}"
             "PLAN.md in this repository is the sole authoritative execution contract. "
             "Treat the ORIGINAL USER TASK only as background context. "
             "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "

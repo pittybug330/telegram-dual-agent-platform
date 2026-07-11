@@ -26,6 +26,70 @@ class FakeRunner:
 
 
 class HeadlessRuntimeTests(unittest.TestCase):
+    def test_persona_instructions_define_claude_uncle_and_codex_ice_queen(self):
+        self.assertIn("uncle figure", prompting.CLAUDE_PERSONA_INSTRUCTION)
+        self.assertIn("ice-queen persona", prompting.CODEX_PERSONA_INSTRUCTION)
+
+    def test_claude_planner_prompt_uses_claude_persona_after_plain_language(self):
+        self.assertIn("uncle figure", CLAUDE_PLANNER_PROMPT)
+        self.assertLess(
+            CLAUDE_PLANNER_PROMPT.index(prompting.PLAIN_LANGUAGE_INSTRUCTION),
+            CLAUDE_PLANNER_PROMPT.index("uncle figure"),
+        )
+        self.assertLess(
+            CLAUDE_PLANNER_PROMPT.index("uncle figure"),
+            CLAUDE_PLANNER_PROMPT.index("Return JSON"),
+        )
+
+    def test_codex_headless_prompts_use_codex_persona_after_plain_language(self):
+        prompts_and_following_text = [
+            (CODEX_REVIEWER_PROMPT, "You judge whether the plan"),
+            (CODEX_EXECUTOR_PROMPT, "For creation, build, or scaffold tasks"),
+            (CODEX_VERIFIER_PROMPT, "For every command"),
+        ]
+        for prompt, following_text in prompts_and_following_text:
+            with self.subTest(prompt=prompt[:40]):
+                self.assertIn("ice-queen persona", prompt)
+                self.assertLess(
+                    prompt.index(prompting.PLAIN_LANGUAGE_INSTRUCTION),
+                    prompt.index("ice-queen persona"),
+                )
+                self.assertLess(prompt.index("ice-queen persona"), prompt.index(following_text))
+
+    def test_language_plain_language_and_batch_g_judgment_criteria_are_unchanged(self):
+        self.assertEqual(
+            prompting.LANGUAGE_INSTRUCTION,
+            'Write all human-readable explanation text in Traditional Chinese (正體中文). '
+            'Keep these in English exactly as specified - do NOT translate them: '
+            'the STATUS:/VERDICT: marker lines and their enum values, the JSON field keys, '
+            'and skill names in the "skills" list. ',
+        )
+        self.assertEqual(
+            prompting.PLAIN_LANGUAGE_INSTRUCTION,
+            'Write the "text" field so a general adult reader with no software background can follow it. '
+            'Avoid unexplained technical jargon (contract, scope gate, worktree, verdict, allowed_paths, and similar terms) — '
+            'when a technical term is unavoidable, gloss what it means in one clause the first time it appears. '
+            'State the finding or decision directly instead of building up to it with filler. '
+            'Do not use vague hedge phrases ("看起來應該可以", "各有優缺點", "因人而異") without giving the concrete reason behind them. '
+            'Do not use AI-flavor stock phrasing (generic uplifting endings, era-framing openers like "在當今...", canned enthusiasm). '
+            'Do not make an unsupported logical leap ("這意味著...") without stating the concrete evidence it rests on. '
+            'Use Taiwan Traditional Chinese vocabulary, not Mainland usage (視頻→影片, 質量→品質, 信息→資訊, 水平→水準, 軟件→軟體, 網絡→網路). '
+            'Write mostly as plain prose; only use a bullet list for content that is genuinely list-shaped (e.g. a set of changed files), not to fragment ordinary sentences. ',
+        )
+        batch_g_criteria = [
+            "完成判準(適用於是否回報 AGREED):acceptance 必須是可驗證的具體檢查(測試指令、檔案存在性、可觀察行為),不得使用「應該可以」「理論上」「大致上」這類無證據字眼。若計畫涉及修改共用函式或既有 pattern,allowed_paths 需涵蓋所有已知呼叫點,不能只改最明顯的那一處。acceptance 盡量寫成機器可判(附「怎麼驗」的具體指令與預期輸出);寫不出驗法的驗收條件視同沒寫,不要納入。若任務存在真正的方向性模糊(而非能從 repo 現況推斷的細節),把不確定性反映在較保守的 allowed_paths 或明列於 acceptance 中,讓稍後的人工核可能看清風險,而不是自行猜測擴大範圍。",
+            "審查時比照以下判準:(1) acceptance 是否可驗證且無空話(沒有「應該」「理論上」字眼)?(2) 若計畫改動共用函式或既有 pattern,是否涵蓋了所有已知呼叫點,而非只改一處?(3) 若連續多輪修訂後,同一類問題重複出現而未真正解決(換了寫法但根因未變)、或差距清單沒有隨輪次縮小,這是方向錯誤訊號,應返回 REJECT 讓人工介入,而不是繼續 CHANGES_REQUESTED 無限循環。(4) 單純的錯字、缺 import、路徑錯這類具體可修問題,才適合 CHANGES_REQUESTED 要求局部修正。",
+            "執行時若發現需要新增依賴套件才能完成任務,停下來在報告中說明,不要自行安裝;若計畫要求修改共用函式或既有 pattern,需確認所有已知呼叫點都已同步處理。",
+            "驗收判準:逐條核對 acceptance,每條需要證據(指令輸出、exit code),不接受目視判斷或「看起來正確」。改動若觸及共用函式或既有 pattern,需確認未破壞其他呼叫點的行為(可用測試或搜尋佐證)。任何一條驗不出證據或指令執行失敗,一律 CHANGES_REQUESTED 並具體指出哪一條、如何失敗;不得因為「大致合理」而放行。",
+        ]
+        for prompt, criterion in zip(
+            [CLAUDE_PLANNER_PROMPT, CODEX_REVIEWER_PROMPT, CODEX_EXECUTOR_PROMPT, CODEX_VERIFIER_PROMPT],
+            batch_g_criteria,
+            strict=True,
+        ):
+            with self.subTest(prompt=prompt[:40]):
+                self.assertIn(criterion, prompt)
+
     def test_plain_language_instruction_targets_general_adult_reader(self):
         self.assertIn("general adult reader", prompting.PLAIN_LANGUAGE_INSTRUCTION)
 

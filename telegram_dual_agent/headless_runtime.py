@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 
 from .agent_output import parse_claude_output, parse_codex_output
-from .prompting import LANGUAGE_INSTRUCTION, PLAIN_LANGUAGE_INSTRUCTION
+from .prompting import LANGUAGE_INSTRUCTION, PLAIN_LANGUAGE_INSTRUCTION, CLAUDE_PERSONA_INSTRUCTION, CODEX_PERSONA_INSTRUCTION
 from .processes import ProcessRunner
 
 
@@ -17,6 +17,7 @@ CLAUDE_PLANNER_PROMPT = (
     "You are Claude Code in planner mode. Do not modify files. "
     f"{LANGUAGE_INSTRUCTION}"
     f"{PLAIN_LANGUAGE_INSTRUCTION}"
+    f"{CLAUDE_PERSONA_INSTRUCTION}"
     "Return JSON with status, text, session_id, allowed_paths, and acceptance when possible. "
     "For tasks that create, build, or scaffold files, allowed_paths must be repo-relative globs and acceptance must state the completion contract. "
     "End text with STATUS: PROPOSING, STATUS: REVISED, or STATUS: AGREED as fallback."
@@ -34,6 +35,7 @@ CODEX_REVIEWER_PROMPT = (
     "You are Codex in reviewer mode. Use read-only analysis. "
     f"{LANGUAGE_INSTRUCTION}"
     f"{PLAIN_LANGUAGE_INSTRUCTION}"
+    f"{CODEX_PERSONA_INSTRUCTION}"
     "You judge whether the plan can satisfy the original task, not merely what already exists in the repo. "
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point and is not a reason to say there is nothing to review. "
     "If a plan for an explicit creation task concludes with zero changes, return CHANGES_REQUESTED and ask for concrete creation steps rather than APPROVE. "
@@ -53,6 +55,7 @@ CODEX_EXECUTOR_PROMPT = (
     "Execute PLAN.md as the sole authoritative execution contract. Treat the ORIGINAL USER TASK only as background context. "
     f"{LANGUAGE_INSTRUCTION}"
     f"{PLAIN_LANGUAGE_INSTRUCTION}"
+    f"{CODEX_PERSONA_INSTRUCTION}"
     "For creation, build, or scaffold tasks, an empty repository is a normal starting point. "
     "When the original task asks to create or build something, you must not return zero changes. "
     "Implement only what PLAN.md lists, and stop with CHANGES_REQUESTED if instructions conflict with it. "
@@ -67,6 +70,7 @@ CODEX_VERIFIER_PROMPT = (
     "commands needed to verify acceptance, including tests, builds, and file existence checks. "
     f"{LANGUAGE_INSTRUCTION}"
     f"{PLAIN_LANGUAGE_INSTRUCTION}"
+    f"{CODEX_PERSONA_INSTRUCTION}"
     "For every command, report the command, exit code, and shortened key output. You must not modify any files. "
     "Return APPROVE only when every acceptance item passes. If any item fails or cannot be verified, return "
     "CHANGES_REQUESTED and explain why."
