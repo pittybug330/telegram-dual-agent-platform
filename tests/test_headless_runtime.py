@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from telegram_dual_agent.headless_runtime import (
@@ -5,6 +6,7 @@ from telegram_dual_agent.headless_runtime import (
     CODEX_EXECUTOR_PROMPT,
     CODEX_REVIEWER_PROMPT,
     HeadlessAgentRuntime,
+    SCHEMA_DIR,
 )
 from telegram_dual_agent.processes import ProcessRegistry
 from tests.helpers import assert_language_instruction
@@ -22,6 +24,105 @@ class FakeRunner:
 
 
 class HeadlessRuntimeTests(unittest.TestCase):
+    def test_claude_turn_uses_configured_model_and_omits_flag_by_default(self):
+        configured_runner = FakeRunner()
+        configured = HeadlessAgentRuntime(
+            runner=configured_runner,
+            repo_path="/repo",
+            claude_model="sonnet",
+        )
+
+        configured.claude_turn("Plan this", {})
+
+        configured_argv = configured_runner.calls[0][0]
+        model_index = configured_argv.index("--model")
+        self.assertEqual(configured_argv[model_index + 1], "sonnet")
+
+        default_runner = FakeRunner()
+        default = HeadlessAgentRuntime(runner=default_runner, repo_path="/repo")
+        default.claude_turn("Plan this", {})
+        self.assertNotIn("--model", default_runner.calls[0][0])
+
+    def test_codex_turn_uses_configured_model(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(
+            runner=runner,
+            repo_path="/repo",
+            codex_model="gpt-5.4",
+        )
+
+        runtime.codex_turn("Review this", {}, mode="review")
+
+        argv = runner.calls[0][0]
+        model_index = argv.index("-m")
+        self.assertEqual(argv[model_index + 1], "gpt-5.4")
+
+    def test_codex_turn_uses_configured_reasoning_effort(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(
+            runner=runner,
+            repo_path="/repo",
+            codex_reasoning_effort="high",
+        )
+
+        runtime.codex_turn("Review this", {}, mode="review")
+
+        argv = runner.calls[0][0]
+        config_index = argv.index("-c")
+        self.assertEqual(argv[config_index + 1], 'model_reasoning_effort="high"')
+
+    def test_default_model_settings_preserve_existing_argv(self):
+        runner = FakeRunner()
+        runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")
+
+        runtime.claude_turn("Plan this", {})
+        runtime.codex_turn("Review this", {}, mode="review")
+
+        claude_schema = json.dumps(json.loads((SCHEMA_DIR / "claude_turn.schema.json").read_text()), sort_keys=True)
+        self.assertEqual(
+            runner.calls[0][0],
+            [
+                "claude",
+                "-p",
+                "Plan this",
+                "--output-format",
+                "json",
+                "--json-schema",
+                claude_schema,
+                "--append-system-prompt",
+                CLAUDE_PLANNER_PROMPT,
+            ],
+        )
+        self.assertEqual(
+            runner.calls[1][0],
+            [
+                "codex",
+                "exec",
+                f"{CODEX_REVIEWER_PROMPT}\n\nReview this",
+                "--sandbox",
+                "read-only",
+                "--output-schema",
+                str(SCHEMA_DIR / "codex_turn.schema.json"),
+                "--json",
+                "--ignore-user-config",
+            ],
+        )
+
+    def test_for_repo_preserves_model_settings(self):
+        runtime = HeadlessAgentRuntime(
+            repo_path="/repo",
+            claude_model="opus",
+            codex_model="gpt-5.4",
+            codex_reasoning_effort="xhigh",
+        )
+
+        child = runtime.for_repo("/worktree")
+
+        self.assertEqual(child.repo_path, "/worktree")
+        self.assertEqual(child.claude_model, "opus")
+        self.assertEqual(child.codex_model, "gpt-5.4")
+        self.assertEqual(child.codex_reasoning_effort, "xhigh")
+
     def test_claude_turn_uses_print_json_and_resume_when_session_exists(self):
         runner = FakeRunner()
         runtime = HeadlessAgentRuntime(runner=runner, repo_path="/repo")

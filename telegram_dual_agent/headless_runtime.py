@@ -57,11 +57,17 @@ class HeadlessAgentRuntime:
         runner: ProcessRunner | None = None,
         claude_bin: str = "claude",
         codex_bin: str = "codex",
+        claude_model: str = "",
+        codex_model: str = "",
+        codex_reasoning_effort: str = "",
     ):
         self.repo_path = str(repo_path)
         self.runner = runner or ProcessRunner()
         self.claude_bin = claude_bin
         self.codex_bin = codex_bin
+        self.claude_model = claude_model
+        self.codex_model = codex_model
+        self.codex_reasoning_effort = codex_reasoning_effort
 
     def claude_turn(self, prompt: str, ctx: dict) -> dict:
         argv = [
@@ -75,6 +81,8 @@ class HeadlessAgentRuntime:
             "--append-system-prompt",
             CLAUDE_PLANNER_PROMPT,
         ]
+        if self.claude_model:
+            argv.extend(["--model", self.claude_model])
         session_id = ctx.get("claude_session_id")
         if session_id:
             argv.extend(["--resume", str(session_id)])
@@ -102,6 +110,10 @@ class HeadlessAgentRuntime:
             "--json",
             "--ignore-user-config",
         ]
+        if self.codex_model:
+            argv.extend(["-m", self.codex_model])
+        if self.codex_reasoning_effort:
+            argv.extend(["-c", f'model_reasoning_effort="{self.codex_reasoning_effort}"'])
 
         parsed = parse_codex_output(self.runner.run(argv, cwd=self.repo_path, task_id=_task_id(ctx)))
         return {"fields": parsed.fields, "text": parsed.text, "session_id": parsed.session_id}
@@ -112,6 +124,9 @@ class HeadlessAgentRuntime:
             runner=self.runner,
             claude_bin=self.claude_bin,
             codex_bin=self.codex_bin,
+            claude_model=self.claude_model,
+            codex_model=self.codex_model,
+            codex_reasoning_effort=self.codex_reasoning_effort,
         )
 
 

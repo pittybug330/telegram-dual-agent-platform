@@ -140,6 +140,40 @@ class MainTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertEqual(captured["timeout"], 123)
 
+    def test_main_passes_model_settings_to_headless_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.sqlite3"
+            env = {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "EVENT_DB_PATH": str(db_path),
+                "SKILLS_ENABLED": "off",
+                "CLAUDE_MODEL": "sonnet",
+                "CODEX_MODEL": "gpt-5.4",
+                "CODEX_REASONING_EFFORT": "high",
+            }
+            captured = {}
+
+            def fake_runtime(**kwargs):
+                captured.update(kwargs)
+                return object()
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main_module.PreflightChecker, "check", return_value=type("Check", (), {"ok": True, "messages": []})()),
+                patch.object(main_module, "HeadlessAgentRuntime", side_effect=fake_runtime),
+                patch.object(main_module.TelegramPoller, "run_forever", return_value=None),
+            ):
+                exit_code = main_module.main()
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(captured["claude_model"], "sonnet")
+            self.assertEqual(captured["codex_model"], "gpt-5.4")
+            self.assertEqual(captured["codex_reasoning_effort"], "high")
+
     def test_main_posts_restart_notice_for_interrupted_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "events.sqlite3"

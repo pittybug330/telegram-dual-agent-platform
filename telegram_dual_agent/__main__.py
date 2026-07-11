@@ -56,6 +56,9 @@ def main() -> int:
             runner=ProcessRunner(registry=registry, timeout=config.agent_turn_timeout),
             claude_bin=config.claude_bin,
             codex_bin=config.codex_bin,
+            claude_model=config.claude_model,
+            codex_model=config.codex_model,
+            codex_reasoning_effort=config.codex_reasoning_effort,
         )
         skill_catalog = None
         if config.skills_enabled:

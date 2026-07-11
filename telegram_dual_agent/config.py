@@ -28,6 +28,9 @@ class AppConfig:
     event_db_path: str
     claude_bin: str = "claude"
     codex_bin: str = "codex"
+    claude_model: str = ""
+    codex_model: str = ""
+    codex_reasoning_effort: str = ""
     max_rounds: int = 6
     skills_enabled: bool = True
     skills_index_path: str = str(DEFAULT_SKILLS_INDEX_PATH)
@@ -53,6 +56,9 @@ class AppConfig:
             event_db_path=str(source.get("EVENT_DB_PATH") or state_dir / "events.sqlite3"),
             claude_bin=str(source.get("CLAUDE_BIN") or "claude"),
             codex_bin=str(source.get("CODEX_BIN") or "codex"),
+            claude_model=str(source.get("CLAUDE_MODEL") or ""),
+            codex_model=str(source.get("CODEX_MODEL") or ""),
+            codex_reasoning_effort=str(source.get("CODEX_REASONING_EFFORT") or ""),
             max_rounds=int(source.get("MAX_ROUNDS", "6")),
             skills_enabled=_truthy(source.get("SKILLS_ENABLED", "true")),
             skills_index_path=str(source.get("SKILLS_INDEX_PATH") or DEFAULT_SKILLS_INDEX_PATH),

@@ -29,6 +29,27 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.max_skills, 3)
         self.assertEqual(config.max_skill_bytes, 6144)
         self.assertEqual(config.agent_turn_timeout, 600)
+        self.assertEqual(config.claude_model, "")
+        self.assertEqual(config.codex_model, "")
+        self.assertEqual(config.codex_reasoning_effort, "")
+
+    def test_config_loads_model_settings_from_environment(self):
+        config = AppConfig.from_env(
+            {
+                "TELEGRAM_CLAUDE_BOT_TOKEN": "claude-token",
+                "TELEGRAM_CODEX_BOT_TOKEN": "codex-token",
+                "TELEGRAM_OWNER_USER_ID": "42",
+                "TELEGRAM_CHAT_ID": "100",
+                "TARGET_REPO_PATH": "/repo",
+                "CLAUDE_MODEL": "sonnet",
+                "CODEX_MODEL": "gpt-5.4",
+                "CODEX_REASONING_EFFORT": "high",
+            }
+        )
+
+        self.assertEqual(config.claude_model, "sonnet")
+        self.assertEqual(config.codex_model, "gpt-5.4")
+        self.assertEqual(config.codex_reasoning_effort, "high")
 
     def test_config_loads_skill_settings_from_environment(self):
         config = AppConfig.from_env(
